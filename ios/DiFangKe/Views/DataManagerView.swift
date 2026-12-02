@@ -396,6 +396,11 @@ struct DataManagerView: View {
     }
 }
 
+struct ShareActivityImage: Identifiable {
+    let id = UUID()
+    let image: UIImage
+}
+
 struct ActivityView: UIViewControllerRepresentable {
     let activityItems: [Any]
     let applicationActivities: [UIActivity]? = nil

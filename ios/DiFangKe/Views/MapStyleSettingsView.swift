@@ -104,6 +104,9 @@ struct BrowseMapPreferences: Equatable {
         return traits
     }
 
+    static let recordedRouteWidth: CGFloat = 3
+    static let recordedRouteAlpha = 0.7
+
     func drawSnapshotLine(_ points: [CGPoint], appearance: UIUserInterfaceStyle, baseWidth: CGFloat,
                           dash: [CGFloat], baseAlpha: Double, baseColor: UIColor) {
         guard let first = points.first else { return }
@@ -267,7 +270,7 @@ final class BrowseRouteRenderer: MKPolylineRenderer {
     func configureTransport(_ preferences: BrowseMapPreferences, traits: UITraitCollection, dashed: Bool,
                             playing: Bool = false, highlighted: Bool = false) {
         let alpha: Double = highlighted || playing ? 1 : (dashed ? 0.4 : 0.7)
-        configure(preferences, traits: traits, width: dashed ? 1.5 : (highlighted ? 4 : 3),
+        configure(preferences, traits: traits, width: dashed ? 1.5 : (highlighted ? 4 : BrowseMapPreferences.recordedRouteWidth),
                   dash: dashed ? [5, 5] : [], alpha: alpha,
                   playbackOpacity: playing && !highlighted ? BrowseMapPreferences.untraveledOpacity(dashed: dashed) : 1)
     }
@@ -354,9 +357,9 @@ struct BrowseMapRoutes: MapContent {
 
     private func paint(dashed: Bool, highlighted: Bool, layer: BrowseMapPreferences.StrokeLayer,
                        prefs: BrowseMapPreferences, ink: UIColor) -> (style: StrokeStyle, color: UIColor) {
-        let style = StrokeStyle(lineWidth: dashed ? 1.5 : (highlighted ? 4 : 3),
+        let style = StrokeStyle(lineWidth: dashed ? 1.5 : (highlighted ? 4 : BrowseMapPreferences.recordedRouteWidth),
                                 lineCap: .round, lineJoin: .round, dash: dashed ? [5, 5] : [])
-        return prefs.routeStroke(style, ink: ink, baseAlpha: highlighted || playing ? 1 : (dashed ? 0.4 : 0.7),
+        return prefs.routeStroke(style, ink: ink, baseAlpha: highlighted || playing ? 1 : (dashed ? 0.4 : BrowseMapPreferences.recordedRouteAlpha),
                                  layer: layer, playbackOpacity: playing && !highlighted
                                      ? BrowseMapPreferences.untraveledOpacity(dashed: dashed) : 1)
     }

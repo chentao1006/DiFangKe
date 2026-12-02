@@ -23,6 +23,7 @@ object NavRoutes {
     const val FOOTPRINT_DETAIL = "footprint_detail/{id}"
     const val TRANSPORT_DETAIL = "transport_detail/{id}"
     const val PLACES_MANAGER = "settings/places"
+    const val PLACES_MANAGER_ADD = "settings/places/add"
     const val SAVED_PLACES = "settings/saved_places"
     const val IGNORED_PLACES = "settings/ignored_places"
     const val ACTIVITY_TYPE_SETTINGS = "settings/activities"
@@ -122,7 +123,13 @@ fun NavGraph(
                 onNavigateToRawPoints = { date ->
                     navController.navigate("raw_points?date=${date.time}")
                 },
-                onNavigateToPlaces = { navController.navigate(NavRoutes.PLACES_MANAGER) }
+                onNavigateToAddPlace = { navController.navigate(NavRoutes.PLACES_MANAGER_ADD) }
+            )
+        }
+        composable(NavRoutes.PLACES_MANAGER_ADD) {
+            com.ct106.difangke.ui.screens.settings.PlacesManagerScreen(
+                onBack = { navController.popBackStack() },
+                openAddOnLaunch = true
             )
         }
         composable(NavRoutes.PLACES_MANAGER) {

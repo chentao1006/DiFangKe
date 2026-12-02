@@ -1,5 +1,7 @@
 package com.ct106.difangke.service.tracking
 
+import com.ct106.difangke.AppConfig
+
 /**
  * Live-tracking thresholds mirrored from iOS `Config.plist` / `AppConfig.swift`.
  * Times are seconds unless the name ends in `_MS`; distances are metres;
@@ -7,7 +9,7 @@ package com.ct106.difangke.service.tracking
  */
 object TrackingConfig {
     // ── Ingest pre-filter (LocationManager.processLocationUpdate) ──
-    const val PHYSICAL_MAX_SPEED_THRESHOLD = 600.0
+    val PHYSICAL_MAX_SPEED_THRESHOLD: Double get() = AppConfig.PHYSICAL_MAX_SPEED_THRESHOLD
     const val REPORTED_HIGH_SPEED_THRESHOLD = 20.0
     const val RIDICULOUS_JUMP_ACCURACY = 400.0
     const val RIDICULOUS_JUMP_DISTANCE = 1_500.0

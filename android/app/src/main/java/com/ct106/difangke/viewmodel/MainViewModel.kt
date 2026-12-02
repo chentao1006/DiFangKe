@@ -281,40 +281,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 db.footprintDao().observeBetween(start, end),
                 db.transportRecordDao().observeForDay(start, end)
             ) { footprints, transports ->
-                val sb = java.lang.StringBuilder()
-                sb.append("[")
-                var first = true
+                val combined = org.json.JSONArray()
+                var hasPoints = false
 
                 // 不再将足迹的漂移点加入到轨迹线中，只保留交通线
 
                 transports.forEach { tp ->
                     kotlinx.coroutines.yield()
-                    try {
+                    runCatching {
                         val array = org.json.JSONArray(tp.pointsJson)
+                        var hasSegmentPoints = false
                         for (i in 0 until array.length()) {
                             val element = array.get(i)
                             if (element is org.json.JSONArray) {
                                 val v1 = element.getDouble(0)
                                 val v2 = element.getDouble(1)
-                                if (!first) sb.append(",")
-                                if (Math.abs(v1) > 90.0) sb.append("[$v2,$v1]") else sb.append("[$v1,$v2]")
-                                first = false
+                                val point = org.json.JSONArray()
+                                if (Math.abs(v1) > 90.0) point.put(v2).put(v1) else point.put(v1).put(v2)
+                                // RouteCoordinate stores timestamp and flags after lat/lon.
+                                // Keep them intact so playback can use the real time axis.
+                                for (extraIndex in 2 until element.length()) point.put(element.get(extraIndex))
+                                combined.put(point)
+                                hasSegmentPoints = true
+                                hasPoints = true
                             } else if (element is org.json.JSONObject) {
                                 val lat = element.optDouble("lat", element.optDouble("latitude", Double.NaN))
                                 val lon = element.optDouble("lon", element.optDouble("longitude", Double.NaN))
                                 if (!lat.isNaN() && !lon.isNaN()) {
-                                    if (!first) sb.append(",")
-                                    sb.append("[$lat,$lon]")
-                                    first = false
+                                    val point = org.json.JSONArray().put(lat).put(lon)
+                                    if (element.has("timestamp")) point.put(element.get("timestamp"))
+                                    combined.put(point)
+                                    hasSegmentPoints = true
+                                    hasPoints = true
                                 }
                             }
                         }
                         // 插入分隔符，防止两段不相关的交通线连成一条直线
-                        if (!first) sb.append(",[0.0,0.0]")
-                    } catch (e: Exception) {}
+                        if (hasSegmentPoints) combined.put(org.json.JSONArray().put(0.0).put(0.0))
+                    }
                 }
-                sb.append("]")
-                if (first) null else sb.toString()
+                if (!hasPoints) null else combined.toString()
             }
 
             // 如果是今天，额外与实时定位合并
@@ -341,7 +347,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val points = RawLocationStore.getInstance(getApplication()).loadLocations(date)
         if (points.isEmpty()) return@runCatching null
         org.json.JSONArray().apply {
-            points.forEach { point -> put(org.json.JSONArray().put(point.latitude).put(point.longitude)) }
+            points.forEach { point ->
+                put(org.json.JSONArray().put(point.latitude).put(point.longitude).put(point.timestamp.time))
+            }
         }.toString()
     }.getOrNull()
 

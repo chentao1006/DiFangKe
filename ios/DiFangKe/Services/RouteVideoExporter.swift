@@ -60,11 +60,34 @@ enum RouteVideoTheme: String, CaseIterable, Identifiable, Sendable {
         colorScheme == .dark ? .dark : .light
     }
 
+    @MainActor static func effective(_ selection: Self?, colorScheme: ColorScheme) -> Self {
+        selection ?? .matching(BrowseMapSettings.shared.value.scheme ?? colorScheme)
+    }
+
     var resolved: RouteVideoResolvedTheme {
         switch self {
         case .light: return .light
         case .dark: return .dark
         }
+    }
+}
+
+struct ExportThemePicker: View {
+    let title: LocalizedStringKey
+    @Binding var selection: RouteVideoTheme?
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Picker(title, selection: Binding(
+            get: { RouteVideoTheme.effective(selection, colorScheme: colorScheme) },
+            set: { selection = $0 }
+        )) {
+            ForEach(RouteVideoTheme.allCases) { theme in
+                Text(theme.title).tag(theme)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
     }
 }
 
@@ -916,7 +939,25 @@ enum RouteVideoExporter {
         // transition joins two adjacent shots), so at most three shot maps
         // are kept in memory at once.
         var shotLayers: [Int: SnapshotLayer] = [:]
+        // Start the next shot while frames for the current shot are being
+        // encoded. Previously every new shot paused the encoder until its
+        // MapKit snapshot finished, which made follow-mode exports spend much
+        // of their time stalled in the middle of the progress bar.
+        var pendingShotLayers: [Int: Task<SnapshotLayer?, Never>] = [:]
         var detailedMapsAvailable = true
+        defer {
+            pendingShotLayers.values.forEach { $0.cancel() }
+        }
+
+        func requestShotLayer(_ index: Int) {
+            guard detailedMapsAvailable,
+                  plan.shots.indices.contains(index),
+                  shotLayers[index] == nil,
+                  pendingShotLayers[index] == nil else { return }
+            pendingShotLayers[index] = Task {
+                try? await shotLayer(plan.shots[index], request: request)
+            }
+        }
 
         for outputIndex in 0..<frameCount {
             if Task.isCancelled {
@@ -940,17 +981,28 @@ enum RouteVideoExporter {
                 for key in shotLayers.keys where !needed.contains(key) {
                     shotLayers[key] = nil
                 }
+                for key in needed {
+                    requestShotLayer(key)
+                }
                 for key in needed where shotLayers[key] == nil {
-                    if let layer = try? await shotLayer(plan.shots[key], request: request) {
-                        shotLayers[key] = layer
-                    } else {
+                    guard let task = pendingShotLayers.removeValue(forKey: key),
+                          let layer = await task.value else {
                         // The overview layer still covers this shot.
                         try Task.checkCancellation()
                         shotLayers.removeAll()
+                        pendingShotLayers.values.forEach { $0.cancel() }
+                        pendingShotLayers.removeAll()
                         detailedMapsAvailable = false
                         break
                     }
+                    if detailedMapsAvailable {
+                        shotLayers[key] = layer
+                    }
                 }
+                // Keep one future map request in flight. It overlaps the
+                // current shot's CPU encoding without increasing the map
+                // image cache beyond the existing neighbouring-shot window.
+                requestShotLayer(shotIndex + 2)
             }
             let camera = RouteVideoCamera.interpolated(
                 plan.cameras[leadingIndex],
@@ -1184,9 +1236,16 @@ private struct RouteVideoTripHeaderView: View {
     }
 }
 
+@MainActor
 struct RouteVideoExportPresentation: Identifiable {
     let id = UUID()
     let source: RouteVideoExportSource
+    let state: RouteVideoExportState
+
+    init(source: RouteVideoExportSource) {
+        self.source = source
+        self.state = RouteVideoExportState()
+    }
 }
 
 extension View {
@@ -1195,7 +1254,7 @@ extension View {
         onDismiss: (() -> Void)? = nil
     ) -> some View {
         sheet(item: item, onDismiss: onDismiss) { presentation in
-            RouteVideoExportOptionsView(source: presentation.source)
+            RouteVideoExportOptionsView(source: presentation.source, state: presentation.state)
                 .background(.regularMaterial, ignoresSafeAreaEdges: .all)
                 .presentationDetents([.large])
                 .presentationBackground(.clear)
@@ -1240,18 +1299,19 @@ struct RouteVideoExportOptionsView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
-    @StateObject private var state = RouteVideoExportState()
+    @ObservedObject var state: RouteVideoExportState
     @State private var cameraMode: RouteVideoCameraMode
     @State private var aspectRatio: RouteVideoAspectRatio = .portrait
     /// nil until the user picks one; the current appearance is preselected.
     @State private var selectedTheme: RouteVideoTheme?
 
     private var theme: RouteVideoTheme {
-        selectedTheme ?? .matching(BrowseMapSettings.shared.value.scheme ?? colorScheme)
+        RouteVideoTheme.effective(selectedTheme, colorScheme: colorScheme)
     }
 
-    init(source: RouteVideoExportSource) {
+    init(source: RouteVideoExportSource, state: RouteVideoExportState) {
         self.source = source
+        self.state = state
         _cameraMode = State(initialValue: source.defaultCameraMode)
     }
 
@@ -1281,16 +1341,7 @@ struct RouteVideoExportOptionsView: View {
                 }
 
                 Section("主题") {
-                    Picker("视频主题", selection: Binding(
-                        get: { theme },
-                        set: { selectedTheme = $0 }
-                    )) {
-                        ForEach(RouteVideoTheme.allCases) { theme in
-                            Text(theme.title).tag(theme)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
+                    ExportThemePicker(title: "视频主题", selection: $selectedTheme)
                     .disabled(state.isExporting)
                 }
 
@@ -1350,7 +1401,6 @@ struct RouteVideoExportOptionsView: View {
         }
         .background(.regularMaterial, ignoresSafeAreaEdges: .all)
         .interactiveDismissDisabled(state.isExporting)
-        .onDisappear { state.cancel() }
     }
 
     private func beginExport() {

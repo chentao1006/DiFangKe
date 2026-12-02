@@ -202,6 +202,21 @@ class RawLocationStore private constructor(context: Context) {
         }
     }
 
+    /**
+     * Removes complete daily raw-log files strictly before [cutoffMillis].
+     * The filenames are ISO calendar days, so parsing them avoids deleting a
+     * partially-current day when this runs around midnight.
+     */
+    fun deleteBefore(cutoffMillis: Long): Int {
+        val cutoffDay = DATE_FMT.get()!!.format(Date(cutoffMillis))
+        return baseDir.listFiles()
+            ?.asSequence()
+            ?.filter { it.isFile && it.extension == "csv" }
+            ?.filter { it.nameWithoutExtension.length == 10 && it.nameWithoutExtension < cutoffDay }
+            ?.count { file -> runCatching { file.delete() }.getOrElse { false } }
+            ?: 0
+    }
+
     /** 获取指定日期的总点数（对应 iOS getTotalPointsCount） */
     fun getTotalPointsCount(date: Date): Int {
         val file = getFile(date)

@@ -11,6 +11,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddLocationAlt
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -69,7 +70,8 @@ private fun distanceMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Doubl
 internal fun CurrentStayTimelineRow(
     trackingState: LocationTrackingService.TrackingState,
     places: List<PlaceEntity>,
-    onRequestArrival: () -> Unit
+    onRequestArrival: () -> Unit,
+    onOpenDashboard: () -> Unit
 ) {
     val context = LocalContext.current
     val ongoing = trackingState as? LocationTrackingService.TrackingState.OngoingStay
@@ -109,6 +111,7 @@ internal fun CurrentStayTimelineRow(
         String.format(Locale.CHINA, "当前速度 %.1f 千米/小时", speedKmh)
     }
 
+    Box(Modifier.fillMaxWidth()) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -134,7 +137,7 @@ internal fun CurrentStayTimelineRow(
         }
         Spacer(Modifier.width(TimelineLayout.markerSpacing))
         Column(
-            modifier = Modifier.weight(1f).padding(vertical = 20.dp),
+            modifier = Modifier.weight(1f).padding(start = 0.dp, top = 20.dp, end = 48.dp, bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             if (ongoing != null) {
@@ -161,6 +164,19 @@ internal fun CurrentStayTimelineRow(
             if (isMoving) {
                 OutlinedButton(onClick = onRequestArrival) { Text("已到达") }
             }
+        }
+    }
+        // Matches the trailing gauge action on iOS CurrentStayTimelineCard.
+        IconButton(
+            onClick = onOpenDashboard,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 16.dp, end = 16.dp)
+                .size(44.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+        ) {
+            Icon(Icons.Default.Speed, contentDescription = "打开仪表盘", tint = MaterialTheme.colorScheme.primary)
         }
     }
 

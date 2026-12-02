@@ -228,6 +228,8 @@ fun RangePickerRow(
 fun StatisticsContent(
     onFootprintSelected: (FootprintEntity) -> Unit,
     onDateSelected: (Date) -> Unit,
+    dismissedPastMemoryID: String? = null,
+    onDismissPastMemory: (String) -> Unit = {},
     modifier: Modifier = Modifier,
     viewModel: StatisticsViewModel = viewModel()
 ) {
@@ -291,6 +293,8 @@ fun StatisticsContent(
                 ReviewMemorableSection(
                     memories = state.memories,
                     pastMemory = snapshot.pastMemory,
+                    dismissedPastMemoryID = dismissedPastMemoryID,
+                    onDismissPastMemory = onDismissPastMemory,
                     onMemoryTap = { memory ->
                         when {
                             memory.isFavorite -> showingAllFavorites = true
@@ -497,10 +501,13 @@ private fun ReviewMetric(icon: String, value: String, label: String, modifier: M
 private fun ReviewMemorableSection(
     memories: List<ReviewMemory>,
     pastMemory: ReviewMemory?,
+    dismissedPastMemoryID: String?,
+    onDismissPastMemory: (String) -> Unit,
     onMemoryTap: (ReviewMemory) -> Unit
 ) {
     val featured = memories.firstOrNull { !it.isFavorite }
-    val compact = memories.filter { it.isFavorite } + listOfNotNull(pastMemory) +
+    val visiblePastMemory = pastMemory?.takeUnless { it.id == dismissedPastMemoryID }
+    val compact = memories.filter { it.isFavorite } + listOfNotNull(visiblePastMemory) +
         memories.filter { it.id != featured?.id && !it.isFavorite }
 
     if (featured == null && compact.isEmpty()) {
@@ -532,6 +539,11 @@ private fun ReviewMemorableSection(
             ReviewMemoryLargeCard(it, onClick = { onMemoryTap(it) }, modifier = Modifier.padding(horizontal = 16.dp))
         }
         if (compact.isNotEmpty()) {
+            if (visiblePastMemory != null) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { onDismissPastMemory(visiblePastMemory.id) }) { Text("今天不再显示") }
+                }
+            }
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)

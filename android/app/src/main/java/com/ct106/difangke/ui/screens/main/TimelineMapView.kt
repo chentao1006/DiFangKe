@@ -6,18 +6,22 @@ import android.graphics.Bitmap
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.viewinterop.AndroidView
+import com.ct106.difangke.AppConfig
 import com.ct106.difangke.data.db.entity.PlaceEntity
 import com.ct106.difangke.ui.components.FootprintMapMarker
 import com.ct106.difangke.ui.components.PreparedFootprintMarker
 import com.ct106.difangke.ui.components.addPreparedFootprintMarkers
 import com.ct106.difangke.ui.components.prepareFootprintMarkers
 import com.ct106.difangke.ui.components.addImportantPlaceCircles
+import com.ct106.difangke.ui.share.GeoPoint
 import com.tencent.tencentmap.mapsdk.maps.CameraUpdateFactory
 import com.tencent.tencentmap.mapsdk.maps.TencentMap
 import com.tencent.tencentmap.mapsdk.maps.TextureMapView
@@ -56,6 +60,12 @@ data class TimelineCameraFit(
 private class PreparedTimelineMapOverlays(
     val places: List<PlaceEntity>,
     val routes: List<List<List<LatLng>>>,
+    /** Ordered, render-ready points for playback; assembled off main with routes. */
+    val playbackCoordinates: List<LatLng>,
+    /** Optional persisted timestamps, aligned with [playbackCoordinates]. */
+    val playbackTimesMillis: List<Long?>,
+    /** Delay after each playback sample, calculated from [playbackTimesMillis] off main. */
+    val playbackDelaysMillis: List<Long>,
     val markers: List<PreparedFootprintMarker>
 )
 
@@ -64,6 +74,7 @@ private class TimelineMapHolder {
     var userMarker: Marker? = null
     var lastFitKey: String? = null
     var lastFollowRequest: Int = 0
+    var lastPlaybackRequest: Int = 0
     var lastUser: LatLng? = null
     var lastDark: Boolean? = null
     var lastBottomPadding: Int = -1
@@ -88,29 +99,92 @@ fun TimelineMapView(
     userLocation: LatLng?,
     isFollowingUser: Boolean,
     followUserRequest: Int,
+    playbackRequest: Int,
+    playbackCancelRequest: Int,
     photoBitmaps: Map<String, Bitmap>,
+    onPlaybackStateChange: (Boolean) -> Unit = {},
+    onRoutePrepared: (List<GeoPoint>) -> Unit = {},
     onUserPan: () -> Unit,
     onMarkerClick: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val holder = remember { TimelineMapHolder() }
+    val mapView = remember { mutableStateOf<TextureMapView?>(null) }
     holder.onUserPan = onUserPan
     holder.onMarkerClick = onMarkerClick
     val isDark = isSystemInDarkTheme()
     val routeColor = MaterialTheme.colorScheme.primary.toArgb()
     val prepared by produceState<PreparedTimelineMapOverlays?>(null, overlays, photoBitmaps, isDark) {
         value = withContext(Dispatchers.Default) {
+            val timedPoints = overlays.routes.flatMap(::parseTimelinePlaybackPoints)
+            val routes = overlays.routes.map(::prepareSmoothedTimelineRoute)
             PreparedTimelineMapOverlays(
                 places = overlays.places,
-                routes = overlays.routes.map(::prepareSmoothedTimelineRoute),
+                routes = routes,
+                // Keep playback samples aligned with timestamps. Routes above
+                // remain independently smoothed for visual rendering.
+                playbackCoordinates = timedPoints.map { it.coordinate },
+                playbackTimesMillis = timedPoints.map { it.timestampMillis },
+                playbackDelaysMillis = timelinePlaybackDelays(timedPoints.map { it.timestampMillis }),
                 markers = if (overlays.markers.isEmpty()) emptyList()
                 else prepareFootprintMarkers(overlays.markers, isDark, photoBitmaps)
             )
         }
     }
-
+    LaunchedEffect(prepared?.playbackCoordinates) {
+        onRoutePrepared(prepared?.playbackCoordinates.orEmpty().map { GeoPoint(it.latitude, it.longitude) })
+    }
+    // Geometry is parsed and smoothed by [prepared] off main. This effect only
+    // drives the SDK marker and the visible, animated camera movement.
+    val currentMapView = mapView.value
+    // Changing [playbackCancelRequest] cancels the running effect. Its finally
+    // block removes the marker and returns the UI to the non-playback state.
+    LaunchedEffect(playbackRequest, playbackCancelRequest, prepared, currentMapView) {
+        if (playbackRequest == 0 || playbackRequest == holder.lastPlaybackRequest) return@LaunchedEffect
+        val map = currentMapView?.map ?: return@LaunchedEffect
+        val route = prepared?.playbackCoordinates.orEmpty()
+        if (route.size < 2) return@LaunchedEffect
+        holder.lastPlaybackRequest = playbackRequest
+        onPlaybackStateChange(true)
+        // Day playback first takes over the map: frame the full route above
+        // the collapsed timeline, then start moving the marker and camera.
+        // Without this handoff the marker appears to animate in place in the
+        // current browsing viewport.
+        applyFit(
+            map = map,
+            view = currentMapView,
+            fit = TimelineCameraFit(key = "playback:$playbackRequest", points = route),
+            bottomPaddingPx = 0,
+            density = currentMapView.resources.displayMetrics.density
+        )
+        kotlinx.coroutines.delay(320L)
+        val marker = map.addMarker(
+            MarkerOptions().position(route.first()).anchor(0.5f, 0.5f)
+                .icon(BitmapDescriptorFactory.defaultMarker(BitmapDescriptorFactory.HUE_AZURE))
+                .zIndex(300f)
+        )
+        val step = maxOf(1, route.size / AppConfig.ROUTE_PLAYBACK_MAX_FRAMES)
+        val delays = prepared?.playbackDelaysMillis.orEmpty()
+        try {
+            route.indices.step(step).forEach { index ->
+                marker.position = route[index]
+                map.animateCamera(CameraUpdateFactory.newLatLng(route[index]))
+                val nextIndex = minOf(route.lastIndex, index + step)
+                val delayMillis = if (delays.isEmpty()) AppConfig.ROUTE_PLAYBACK_FRAME_INTERVAL_MS else
+                    delays.subList(index.coerceAtMost(delays.lastIndex), nextIndex.coerceAtMost(delays.size)).sum()
+                        .coerceAtLeast(AppConfig.ROUTE_PLAYBACK_FRAME_INTERVAL_MS)
+                kotlinx.coroutines.delay(delayMillis)
+            }
+        } finally {
+            marker.remove()
+            onPlaybackStateChange(false)
+        }
+    }
     AndroidView(
-        factory = { ctx -> TextureMapView(ctx).apply { onResume() } },
+        factory = { ctx -> TextureMapView(ctx).apply {
+            onResume()
+            mapView.value = this
+        } },
         modifier = modifier,
         onRelease = { view ->
             view.onPause()
@@ -206,6 +280,57 @@ fun TimelineMapView(
             // Wait for data before consuming this key.
         }
     }
+}
+
+/** A route point with its optional persisted epoch-millis timestamp. */
+internal data class TimelinePlaybackPoint(val coordinate: LatLng, val timestampMillis: Long?)
+
+/** Parses the same legacy route shapes as [parseRouteSegments], preserving time when present. */
+internal fun parseTimelinePlaybackPoints(pointsJson: String?): List<TimelinePlaybackPoint> {
+    if (pointsJson.isNullOrBlank()) return emptyList()
+    return runCatching {
+        val array = org.json.JSONArray(pointsJson)
+        buildList {
+            for (i in 0 until array.length()) {
+                val item = array.optJSONArray(i)
+                val objectItem = if (item == null) array.optJSONObject(i) else null
+                val first = if (item != null) item.optDouble(0, Double.NaN) else
+                    objectItem?.let { it.optDouble("lat", it.optDouble("latitude", Double.NaN)) } ?: Double.NaN
+                val second = if (item != null) item.optDouble(1, Double.NaN) else
+                    objectItem?.let { it.optDouble("lon", it.optDouble("longitude", Double.NaN)) } ?: Double.NaN
+                if (!first.isFinite() || !second.isFinite() || (first == 0.0 && second == 0.0)) continue
+                val timestamp = when {
+                    item != null && item.length() >= 3 -> normalizeTimelineTimestamp(item.optDouble(2, Double.NaN))
+                    objectItem?.has("timestamp") == true -> normalizeTimelineTimestamp(objectItem.optDouble("timestamp", Double.NaN))
+                    else -> null
+                }
+                val coordinate = if (kotlin.math.abs(first) > 90.0) LatLng(second, first) else LatLng(first, second)
+                add(TimelinePlaybackPoint(coordinate, timestamp))
+            }
+        }
+    }.getOrDefault(emptyList())
+}
+
+private fun normalizeTimelineTimestamp(raw: Double): Long? = when {
+    !raw.isFinite() || raw <= 0 -> null
+    raw > 1e11 -> raw.toLong()
+    raw >= 1e9 -> (raw * 1_000).toLong()
+    else -> ((raw + 978_307_200.0) * 1_000).toLong()
+}
+
+/** Keeps the configured short preview duration while retaining recorded relative timing. */
+internal fun timelinePlaybackDelays(times: List<Long?>): List<Long> {
+    if (times.size < 2) return emptyList()
+    val fallback = AppConfig.ROUTE_PLAYBACK_FRAME_INTERVAL_MS
+    val validDeltas = times.zipWithNext().map { (start, end) ->
+        if (start != null && end != null && end > start) end - start else null
+    }
+    val total = validDeltas.filterNotNull().sum().takeIf { it > 0 } ?: return List(times.size) { fallback }
+    val targetTotal = AppConfig.ROUTE_PLAYBACK_MAX_FRAMES * fallback
+    return validDeltas.map { delta ->
+        if (delta == null) fallback else (delta.toDouble() / total * targetTotal)
+            .toLong().coerceIn(16L, 1_000L)
+    } + fallback
 }
 
 private fun applyFit(

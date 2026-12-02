@@ -4387,19 +4387,9 @@ class PersistentTimelineBuilder {
     }
 
     private static func resolveSingleAddress(coordinate: CLLocationCoordinate2D) async -> String {
-        do {
-            let geocoder = CLGeocoder()
-            let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
-            let placemarks = try await geocoder.reverseGeocodeLocation(location)
-            if let placemark = placemarks.first {
-                return await TimelineBuilder.resolveProminentPOI(coordinate: coordinate, placemark: placemark)
-            }
-        } catch {
-            print("Geocoder failed: \(error)")
-        }
-        return ""
+        await TimelineBuilder.resolveEndpoint(coordinate: coordinate).name
     }
-    
+
     static func coordinate(at time: Date, in items: [TimelineItem]) -> CLLocationCoordinate2D? {
         guard !items.isEmpty else { return nil }
         
@@ -4794,6 +4784,21 @@ final class TransportRouteSpanCache: @unchecked Sendable {
 }
 
 extension TimelineBuilder {
+    static func resolveEndpoint(coordinate: CLLocationCoordinate2D) async -> (name: String, city: String?) {
+        do {
+            let geocoder = CLGeocoder()
+            let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+            let placemarks = try await geocoder.reverseGeocodeLocation(location)
+            if let placemark = placemarks.first {
+                let name = await resolveProminentPOI(coordinate: coordinate, placemark: placemark)
+                return (name, placemark.locality ?? placemark.administrativeArea)
+            }
+        } catch {
+            print("Geocoder failed: \(error)")
+        }
+        return ("", nil)
+    }
+
     static func resolveProminentPOI(coordinate: CLLocationCoordinate2D, placemark: CLPlacemark) async -> String {
         let baseName = bestPlaceName(from: placemark)
         

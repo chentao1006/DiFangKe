@@ -77,6 +77,7 @@ fun ReviewScreen(
     val preferences = remember { com.ct106.difangke.DiFangKeApp.instance.preferences }
     val introductionCompleted by preferences.reviewIntroductionCompleted.collectAsState(initial = true)
     val suggestionShown by preferences.reviewPhotoImportSuggestionShown.collectAsState(initial = true)
+    val dismissedPastMemoryID by preferences.reviewDismissedPastMemoryID.collectAsState(initial = null)
     var shareRequest by remember { mutableStateOf<ShareCardRequest?>(null) }
     var showingPhotoImportSuggestion by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -116,6 +117,8 @@ fun ReviewScreen(
         StatisticsContent(
             onFootprintSelected = onFootprintSelected,
             onDateSelected = onDateSelected,
+            dismissedPastMemoryID = dismissedPastMemoryID,
+            onDismissPastMemory = { id -> scope.launch { preferences.setReviewDismissedPastMemoryID(id) } },
             modifier = Modifier.padding(padding),
             viewModel = statisticsViewModel
         )

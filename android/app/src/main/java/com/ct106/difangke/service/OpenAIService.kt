@@ -452,4 +452,27 @@ class OpenAIService private constructor() {
             null
         }
     }
+
+    /**
+     * Uses the same authenticated, rate-limited request path as the rest of
+     * the app, with constraints appropriate for an editable travel plan.
+     */
+    suspend fun getTripPlanningAdvice(prompt: String): String? = withContext(Dispatchers.IO) {
+        val body = mapOf(
+            "temperature" to 0.45,
+            "response_format" to mapOf("type" to "json_object"),
+            "messages" to listOf(
+                mapOf(
+                    "role" to "system",
+                    "content" to "你是一位谨慎的旅行规划助手。必须返回 JSON：{\"advice\":\"建议文本\",\"orderedPlaceNames\":[\"已有地点名称，按建议顺序\"]}。只能重排用户已提供的地点，不能新增、删除或杜撰地点。不要编造营业时间、票价、交通班次或地点事实。"
+                ),
+                mapOf("role" to "user", "content" to prompt)
+            )
+        )
+        val response = postRequest(body) ?: return@withContext null
+        runCatching {
+            response.getJSONArray("choices").getJSONObject(0)
+                .getJSONObject("message").getString("content").trim()
+        }.getOrNull()
+    }
 }

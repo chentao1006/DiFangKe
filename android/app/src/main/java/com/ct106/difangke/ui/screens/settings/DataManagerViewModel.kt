@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ct106.difangke.DiFangKeApp
+import com.ct106.difangke.RawDeletionPeriod
 import com.ct106.difangke.data.location.RawLocationStore
 import com.ct106.difangke.service.PersistentTimelineBuilder
 import com.aptabase.Aptabase
@@ -103,6 +104,26 @@ class DataManagerViewModel(application: Application) : AndroidViewModel(applicat
                 _importResult.value = "原始轨迹日志已导出。"
             } catch (e: Exception) {
                 _importResult.value = "日志导出失败: ${e.message}"
+            } finally {
+                _isProcessing.value = false
+            }
+        }
+    }
+
+    fun deleteHistoricalRawLogs(period: RawDeletionPeriod) {
+        viewModelScope.launch {
+            _isProcessing.value = true
+            try {
+                val deleted = withContext(Dispatchers.IO) {
+                    rawStore.deleteBefore(period.cutoffMillis())
+                }
+                _importResult.value = if (deleted == 0) {
+                    "没有 ${period.label} 的原始轨迹可删除。"
+                } else {
+                    "已删除 $deleted 天 ${period.label} 的原始轨迹。"
+                }
+            } catch (error: Exception) {
+                _importResult.value = "删除原始轨迹失败：${error.message ?: "未知错误"}"
             } finally {
                 _isProcessing.value = false
             }

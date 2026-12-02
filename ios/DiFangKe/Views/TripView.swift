@@ -8910,19 +8910,17 @@ struct TripDetailView: View {
                     .mapAnnotationLayer(MapAnnotationLayer.footprint)
                 }
             }
-        } else if let frame = currentTripPlaybackFrame {
-            ForEach(tripPlayback.stopMarkers) { marker in
-                if marker.stopIndex < frame.completedStopCount {
-                    Annotation("", coordinate: marker.coordinate, anchor: .bottom) {
-                        TripFootprintMapMarker(
-                            icon: marker.symbolName,
-                            tint: marker.colorHex.flatMap { Color(hex: $0) } ?? .dfkAccent,
-                            duration: marker.duration,
-                            photoAssetIDs: [],
-                            isSelected: false
-                        )
-                        .mapAnnotationLayer(MapAnnotationLayer.footprint)
-                    }
+        } else if let playbackOverlay = tripPlaybackOverlay {
+            ForEach(playbackOverlay.visibleStopMarkers) { marker in
+                Annotation("", coordinate: marker.coordinate, anchor: .bottom) {
+                    TripFootprintMapMarker(
+                        icon: marker.symbolName,
+                        tint: marker.colorHex.flatMap { Color(hex: $0) } ?? .dfkAccent,
+                        duration: marker.duration,
+                        photoAssetIDs: [],
+                        isSelected: false
+                    )
+                    .mapAnnotationLayer(MapAnnotationLayer.footprint)
                 }
             }
         }

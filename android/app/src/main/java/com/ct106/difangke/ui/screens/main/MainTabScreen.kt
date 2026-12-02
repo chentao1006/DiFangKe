@@ -14,6 +14,8 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import com.ct106.difangke.ui.screens.history.ReviewScreen
@@ -42,10 +44,11 @@ fun MainTabScreen(
     initialDate: Date?,
     onNavigate: (String) -> Unit,
     onNavigateToRawPoints: (Date) -> Unit,
-    onNavigateToPlaces: () -> Unit
+    onNavigateToAddPlace: () -> Unit
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.RECORDS) }
     var destination by remember { mutableStateOf<TimelineDestination?>(null) }
+    var showingDashboard by remember { mutableStateOf(false) }
 
     BackHandler(enabled = selectedTab != MainTab.RECORDS) { selectedTab = MainTab.RECORDS }
 
@@ -78,7 +81,8 @@ fun MainTabScreen(
                 destination = destination,
                 onDestinationConsumed = { destination = null },
                 onNavigateToRawPoints = onNavigateToRawPoints,
-                onNavigateToPlaces = onNavigateToPlaces
+                onNavigateToPlaces = onNavigateToAddPlace,
+                onOpenDashboard = { showingDashboard = true }
             )
             when (selectedTab) {
                 MainTab.RECORDS -> Unit
@@ -95,6 +99,11 @@ fun MainTabScreen(
                 )
                 MainTab.SETTINGS -> SettingsScreen(onNavigate = onNavigate)
             }
+        }
+    }
+    if (showingDashboard) {
+        Dialog(onDismissRequest = { showingDashboard = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            TrackingDashboardScreen(onClose = { showingDashboard = false })
         }
     }
 }

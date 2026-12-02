@@ -48,6 +48,8 @@ class AppPreferences(private val context: Context) {
         val KEY_TRIP_INTRO_COMPLETED = booleanPreferencesKey("tripIntroductionCompleted")
         val KEY_REVIEW_INTRO_COMPLETED = booleanPreferencesKey("reviewIntroductionCompleted")
         val KEY_REVIEW_PHOTO_IMPORT_SUGGESTION_SHOWN = booleanPreferencesKey("reviewPhotoImportSuggestionShown")
+        /** Identifier of the past-memory card the user explicitly hid. */
+        val KEY_REVIEW_DISMISSED_PAST_MEMORY_ID = stringPreferencesKey("reviewDismissedPastMemoryID")
         val KEY_TRIP_AUTOMATIC_RECOGNITION = booleanPreferencesKey("tripAutomaticRecognitionEnabled")
         val KEY_TRIP_SCAN_RUNNING = booleanPreferencesKey("tripScanRunning")
         val KEY_TRIP_SCAN_CURSOR = longPreferencesKey("tripScanCursor")
@@ -95,6 +97,7 @@ class AppPreferences(private val context: Context) {
     val tripIntroductionCompleted: Flow<Boolean> = context.dataStore.data.map { it[KEY_TRIP_INTRO_COMPLETED] ?: false }
     val reviewIntroductionCompleted: Flow<Boolean> = context.dataStore.data.map { it[KEY_REVIEW_INTRO_COMPLETED] ?: false }
     val reviewPhotoImportSuggestionShown: Flow<Boolean> = context.dataStore.data.map { it[KEY_REVIEW_PHOTO_IMPORT_SUGGESTION_SHOWN] ?: false }
+    val reviewDismissedPastMemoryID: Flow<String?> = context.dataStore.data.map { it[KEY_REVIEW_DISMISSED_PAST_MEMORY_ID] }
     val tripAutomaticRecognitionEnabled: Flow<Boolean> = context.dataStore.data.map { it[KEY_TRIP_AUTOMATIC_RECOGNITION] ?: false }
     val tripScanRunning: Flow<Boolean> = context.dataStore.data.map { it[KEY_TRIP_SCAN_RUNNING] ?: false }
 
@@ -150,6 +153,9 @@ class AppPreferences(private val context: Context) {
     suspend fun setTripIntroductionCompleted(completed: Boolean) = context.dataStore.edit { it[KEY_TRIP_INTRO_COMPLETED] = completed }
     suspend fun setReviewIntroductionCompleted(completed: Boolean) = context.dataStore.edit { it[KEY_REVIEW_INTRO_COMPLETED] = completed }
     suspend fun setReviewPhotoImportSuggestionShown(shown: Boolean) = context.dataStore.edit { it[KEY_REVIEW_PHOTO_IMPORT_SUGGESTION_SHOWN] = shown }
+    suspend fun setReviewDismissedPastMemoryID(id: String?) = context.dataStore.edit {
+        if (id == null) it.remove(KEY_REVIEW_DISMISSED_PAST_MEMORY_ID) else it[KEY_REVIEW_DISMISSED_PAST_MEMORY_ID] = id
+    }
     suspend fun setTripAutomaticRecognitionEnabled(enabled: Boolean) = context.dataStore.edit { it[KEY_TRIP_AUTOMATIC_RECOGNITION] = enabled }
     suspend fun setTripScanRunning(running: Boolean) = context.dataStore.edit { it[KEY_TRIP_SCAN_RUNNING] = running }
     suspend fun getTripScanCursor(): Long? = context.dataStore.data.map { it[KEY_TRIP_SCAN_CURSOR] }.first()

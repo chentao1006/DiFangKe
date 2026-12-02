@@ -37,12 +37,13 @@ import kotlinx.coroutines.launch
 @Composable
 fun PlacesManagerScreen(
     onBack: () -> Unit,
+    openAddOnLaunch: Boolean = false,
     viewModel: PlacesViewModel = viewModel()
 ) {
     val places by viewModel.importantPlaces.collectAsState()
     var placeToDelete by remember { mutableStateOf<PlaceEntity?>(null) }
     var editingPlace by remember { mutableStateOf<PlaceEntity?>(null) }
-    var showingAddDialog by remember { mutableStateOf(false) }
+    var showingAddDialog by remember { mutableStateOf(openAddOnLaunch) }
 
     Scaffold(
         topBar = {

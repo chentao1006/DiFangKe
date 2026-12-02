@@ -22,8 +22,8 @@ extension View {
         }
     }
 
-    func dfkCircleGlassButtonStyle() -> some View {
-        buttonStyle(DFKCircleGlassButtonStyle())
+    func dfkCircleGlassButtonStyle(diameter: CGFloat = 44) -> some View {
+        buttonStyle(DFKCircleGlassButtonStyle(diameter: diameter))
     }
 
     @ViewBuilder
@@ -37,10 +37,12 @@ extension View {
 }
 
 private struct DFKCircleGlassButtonStyle: ButtonStyle {
+    let diameter: CGFloat
+
     func makeBody(configuration: Configuration) -> some View {
         let circle = configuration.label
             .font(.body.weight(.semibold))
-            .frame(minWidth: 44, minHeight: 44)
+            .frame(minWidth: diameter, minHeight: diameter)
             .contentShape(Circle())
 
         if #available(iOS 26.0, *) {

@@ -1,10 +1,12 @@
 import SwiftUI
+import SwiftData
 import MapKit
 import CoreMotion
 import simd
 import WeatherKit
 
 private enum DashboardSample {
+    case finish(Date, HourWeather?, URL?)
     case refresh
     case fix(CLLocation, CLLocation)
     case acceleration(SIMD3<Double>, time: TimeInterval, heading: Double, trueNorth: Bool)
@@ -17,15 +19,18 @@ private struct DashboardReading {
     var highest: Double?
     var heading: Double?
     var altitude: Double?
-    var ascent: Double?
     var routes = BrowseRouteBatch.empty
 }
 
 private struct DashboardMeter {
     var reading = DashboardReading()
+    var altitudeMean = 0.0
+    var altitudeCount = 0
+    var weatherHours: [(start: Date, location: CLLocation)] = []
+    var origin: CLLocation?
+    var originLookup: Task<(name: String, city: String?), Never>?
     var previous: CLLocation?
     var lastFixTime: Date?
-    var filteredAltitude: Double?
     var hasCourse = false
     var coordinates: [CLLocationCoordinate2D] = []
     private var previousSpeedSample: (speed: Double, time: Date)?
@@ -34,8 +39,9 @@ private struct DashboardMeter {
     var motionVelocity = SIMD3<Double>.zero
     let decaySeconds = AppConfig.shared.double(forKey: "DASHBOARD_MOTION_DECAY_SECONDS")
     private let maximumAcceleration = AppConfig.shared.double(forKey: "DASHBOARD_MAX_MOTION_ACCELERATION_MPS2")
-    private var speedSamples: [Double] = []
-    private var detectedShake = false
+    private let filterWindow = AppConfig.shared.double(forKey: "DASHBOARD_SPEED_FILTER_SECONDS")
+    private var speedSamples: [(time: TimeInterval, speed: Double)] = []
+    private var suppressMotionUntil: TimeInterval = 0
     var motionTime: TimeInterval?
     let start: Date
 
@@ -43,19 +49,25 @@ private struct DashboardMeter {
 
     mutating func accept(_ sample: DashboardSample) {
         switch sample {
-        case .refresh:
-            defer {
-                speedSamples.removeAll(keepingCapacity: true)
-                detectedShake = false
+        case .finish, .refresh:
+            let now = ProcessInfo.processInfo.systemUptime
+            let window = filterWindow
+            speedSamples.removeAll { now - $0.time > window }
+            guard !speedSamples.isEmpty else {
+                // Sensor delivery can pause at a stop. Recheck the age of the
+                // last GPS fix on each display tick instead of freezing a digit.
+                if let displayed = reading.speed {
+                    reading.speed = min(displayed, freshGroundSpeed * 3.6)
+                }
+                return
             }
-            guard !speedSamples.isEmpty else { return }
             let speed: Double
-            if detectedShake {
+            if now < suppressMotionUntil {
                 speed = freshGroundSpeed * 3.6
             } else {
-                speedSamples.sort()
-                let middle = speedSamples.count / 2
-                speed = (speedSamples[middle] + speedSamples[(speedSamples.count - 1) / 2]) / 2
+                let speeds = speedSamples.map(\.speed).sorted()
+                let middle = speeds.count / 2
+                speed = (speeds[middle] + speeds[(speeds.count - 1) / 2]) / 2
             }
             reading.speed = speed
             reading.highest = max(reading.highest ?? speed, speed)
@@ -75,6 +87,14 @@ private struct DashboardMeter {
                 reading.average = reading.kilometers * 3600 / location.timestamp.timeIntervalSince(start)
             }
             if location.timestamp >= start {
+                if let hour = Calendar.current.dateInterval(of: .hour, for: location.timestamp)?.start,
+                   weatherHours.last?.start != hour {
+                    weatherHours.append((hour, location))
+                }
+                if origin == nil {
+                    origin = location
+                    originLookup = Task { await TimelineBuilder.resolveEndpoint(coordinate: location.coordinate) }
+                }
                 previous = location
                 coordinates.append(mapped.coordinate)
             }
@@ -94,11 +114,12 @@ private struct DashboardMeter {
             alignedToNorth = trueNorth
             if !hasCourse, heading >= 0 { reading.heading = heading.rounded() }
             defer { motionTime = time }
+            let now = ProcessInfo.processInfo.systemUptime
             if simd_length(acceleration) > maximumAcceleration {
-                detectedShake = true
+                suppressMotionUntil = now + filterWindow
                 motionVelocity = .zero
             }
-            if !detectedShake, let last = motionTime, time > last {
+            if now >= suppressMotionUntil, let last = motionTime, time > last {
                 let dt = time - last
                 // A leaky integral isolates short handset movements and drops
                 // residual velocity after a pause in sensor delivery.
@@ -139,18 +160,10 @@ private struct DashboardMeter {
             return
         }
         reading.altitude = height
-        guard location.timestamp >= start else { return }
-        guard let previousHeight = filteredAltitude else {
-            // Start at the upper edge so an uncertain first fix cannot create ascent.
-            filteredAltitude = height + uncertainty
-            reading.ascent = 0
-            return
+        if location.timestamp >= start {
+            altitudeCount += 1
+            altitudeMean += (height - altitudeMean) / Double(altitudeCount)
         }
-        // Count only a rise required by the new measurement's uncertainty interval.
-        // Descents move the reference down, preserving the gain on the next climb.
-        let nextHeight = min(height + uncertainty, max(height - uncertainty, previousHeight))
-        filteredAltitude = nextHeight
-        reading.ascent = (reading.ascent ?? 0) + max(0, nextHeight - previousHeight)
     }
 
     var alignedToNorth = false
@@ -171,14 +184,14 @@ private struct DashboardMeter {
         } else {
             speed = simd_length(motionVelocity)
         }
-        if speed.isFinite { speedSamples.append(speed * 3.6) }
+        if speed.isFinite { speedSamples.append((ProcessInfo.processInfo.systemUptime, speed * 3.6)) }
     }
 
 }
 
 struct FootprintDashboard: View {
     let locationManager: LocationManager
-    @Environment(\.dismiss) private var dismiss
+    let onFinish: (DashboardSummary) -> Void
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("dashboardPortraitMapFraction") private var portraitFraction = 0.5
@@ -189,6 +202,7 @@ struct FootprintDashboard: View {
     @State private var reading = DashboardReading()
     @State private var weatherLocation: CLLocation?
     @State private var weather: HourWeather?
+    @State private var lastDisplayedWeather: HourWeather?
     @State private var weatherPlaceholder = "—"
     @State private var attribution: WeatherAttribution?
     @State private var position: MapCameraPosition
@@ -203,7 +217,8 @@ struct FootprintDashboard: View {
     @ScaledMetric(relativeTo: .largeTitle) private var elapsedFontSize: CGFloat = 44
     @State private var samples = AsyncStream<DashboardSample>.makeStream()
 
-    init(locationManager: LocationManager) {
+    init(locationManager: LocationManager, onFinish: @escaping (DashboardSummary) -> Void) {
+        self.onFinish = onFinish
         self.locationManager = locationManager
         _position = State(initialValue: locationManager.lastLocation.map { Self.streetCamera($0, heading: nil) } ?? .automatic)
     }
@@ -292,7 +307,10 @@ struct FootprintDashboard: View {
         .interactiveDismissDisabled()
         .alert("退出仪表盘？", isPresented: $confirmingExit) {
             Button("继续使用", role: .cancel) { }
-            Button("退出", role: .destructive) { dismiss() }
+            Button("退出", role: .destructive) {
+                samples.continuation.yield(.finish(Date(), lastDisplayedWeather, attribution?.legalPageURL))
+                samples.continuation.finish()
+            }
         } message: {
             Text("退出后将结束本次计时和速度统计。")
         }
@@ -320,8 +338,9 @@ struct FootprintDashboard: View {
                     let next = try await Self.nextHourlyForecast(for: location)
                     guard !Task.isCancelled else { return }
                     weather = next
+                    if let next { lastDisplayedWeather = next }
                     weatherPlaceholder = "暂不可用"
-                    attribution = try? await WeatherService.shared.attribution
+                    if let updated = try? await WeatherService.shared.attribution { attribution = updated }
                 } catch {
                     if !Task.isCancelled {
                         weather = nil
@@ -419,6 +438,11 @@ struct FootprintDashboard: View {
             for await sample in stream {
                 guard !Task.isCancelled else { break }
                 meter.accept(sample)
+                if case let .finish(end, displayedWeather, source) = sample {
+                    let summary = DashboardSummary(meter: meter, end: end, displayedWeather: displayedWeather, source: source)
+                    await MainActor.run { onFinish(summary) }
+                    break
+                }
                 guard case .refresh = sample else { continue }
                 let value = meter.reading
                 await MainActor.run { reading = value }
@@ -439,8 +463,7 @@ struct FootprintDashboard: View {
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
                         HStack(spacing: 4) {
-                            Image(systemName: weather.symbolName)
-                                .symbolRenderingMode(.multicolor)
+                            DashboardWeatherIcon(symbol: weather.symbolName, description: weather.condition.description)
                             auxiliaryReading(temperature, unit: "°C")
                         }
                         .font(.headline.monospacedDigit())
@@ -483,18 +506,10 @@ struct FootprintDashboard: View {
             HStack(alignment: .firstTextBaseline) {
                 metric("均速", number(reading.average), unit: "km/h")
                     .frame(maxWidth: .infinity, alignment: .leading)
-                VStack(spacing: 2) {
-                    Text("海拔").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
-                    HStack(spacing: 16) {
-                        auxiliaryReading(number(reading.altitude), unit: "m")
-                            .accessibilityLabel("海拔 \(number(reading.altitude)) 米")
-                        if let ascent = reading.ascent?.rounded(.toNearestOrEven), ascent > 0 {
-                            auxiliaryReading("↑ \(number(ascent))", unit: "m")
-                                .accessibilityLabel("累计爬升 \(number(ascent)) 米")
-                        }
-                    }
-                    .font(.headline.monospacedDigit())
-                }
+                metric("海拔", number(reading.altitude), unit: "m", alignment: .center)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .layoutPriority(1)
                 metric("最高", number(reading.highest), unit: "km/h", alignment: .trailing)
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
@@ -510,11 +525,12 @@ struct FootprintDashboard: View {
     }
 
     private func auxiliaryReading(_ value: String, unit: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 2) {
-            Text(value)
-            Text(unit).font(.caption2).foregroundStyle(.secondary)
-        }
-        .accessibilityElement(children: .combine)
+        readingText(value, unit: unit)
+    }
+
+    private func readingText(_ value: String, unit: String) -> Text {
+        let suffix = Text(unit).font(.caption2).foregroundColor(.secondary)
+        return Text("\(value) \(suffix)")
     }
 
     private func metric(_ title: String, _ value: String, unit: String, alignment: HorizontalAlignment = .leading) -> some View {
@@ -579,5 +595,460 @@ private struct SegmentSpeed: View {
             context.fill(illuminated, with: .color(.white))
         }
         .padding(-Self.glowMargin)
+    }
+}
+
+struct DashboardSummary: Identifiable {
+    let id = UUID()
+    let range: String
+    let duration: String
+    let distance: String
+    let average: String
+    let highest: String
+    let altitude: String
+    fileprivate let origin: CLLocation?
+    fileprivate let destination: CLLocation?
+    fileprivate let originLookup: Task<(name: String, city: String?), Never>?
+    let coordinates: [CLLocationCoordinate2D]
+    let routes: BrowseRouteBatch
+    let brandSlogan = AppConfig.shared.randomShareBrandSlogan()
+    let weatherHours: [(start: Date, location: CLLocation)]
+    let end: Date
+
+    fileprivate let fallbackWeather: DashboardWeatherHistory?
+
+    fileprivate init(meter: DashboardMeter, end: Date, displayedWeather: HourWeather?, source: URL?) {
+        func number(_ value: Double?, places: Int = 0) -> String {
+            value?.formatted(.number.precision(.fractionLength(places))) ?? "—"
+        }
+        let seconds = max(0, end.timeIntervalSince(meter.start))
+        let finishDate: Date.FormatStyle.DateStyle = Calendar.current.isDate(meter.start, inSameDayAs: end) ? .omitted : .abbreviated
+        range = meter.start.formatted(date: .abbreviated, time: .shortened) + " – " + end.formatted(date: finishDate, time: .shortened)
+        duration = Duration.seconds(seconds.rounded(.down)).formatted(.time(pattern: .hourMinuteSecond))
+        distance = number(meter.reading.kilometers, places: 2)
+        average = number(meter.coordinates.count > 1 && seconds > 0 ? meter.reading.kilometers * 3600 / seconds : nil)
+        highest = number(meter.reading.highest)
+        altitude = number(meter.altitudeCount > 0 ? meter.altitudeMean : nil)
+        routes = meter.reading.routes
+        origin = meter.origin
+        destination = meter.previous
+        originLookup = meter.originLookup
+        coordinates = meter.coordinates
+        fallbackWeather = displayedWeather.map {
+            DashboardWeatherHistory(conditions: [.init(id: $0.symbolName, description: $0.condition.description)],
+                                    temperature: number($0.temperature.converted(to: .celsius).value) + "°C",
+                                    source: source, forecastTime: $0.date)
+        }
+        self.end = end
+        weatherHours = meter.weatherHours
+    }
+}
+
+private struct DashboardWeatherIcon: View {
+    let symbol: String
+    let description: String
+    var renderingMode: SymbolRenderingMode = .multicolor
+
+    var body: some View {
+        Image(systemName: symbol)
+            .symbolRenderingMode(renderingMode)
+            .accessibilityLabel(Text(description))
+    }
+}
+
+private struct DashboardWeatherHistory {
+    struct Condition: Identifiable {
+        let id: String
+        let description: String
+    }
+
+    let conditions: [Condition]
+    let temperature: String
+    let source: URL?
+    var forecastTime: Date? = nil
+}
+
+private extension DashboardSummary {
+    func historicalWeather() async -> DashboardWeatherHistory? {
+        var temperatures: [Double] = []
+        var conditions: [DashboardWeatherHistory.Condition] = []
+        for hour in weatherHours {
+            guard !Task.isCancelled else { return nil }
+            let until = min(end, hour.start.addingTimeInterval(3600))
+            guard until > hour.start,
+                  let data = try? await WeatherService.shared.weather(for: hour.location, including: .hourly(startDate: hour.start, endDate: until)),
+                  let sample = data.first(where: { $0.date == hour.start }) else { continue }
+            temperatures.append(sample.temperature.converted(to: .celsius).value)
+            if !conditions.contains(where: { $0.id == sample.symbolName }) {
+                conditions.append(.init(id: sample.symbolName, description: sample.condition.description))
+            }
+        }
+        guard let low = temperatures.min()?.rounded(), let high = temperatures.max()?.rounded() else { return nil }
+        let attribution = try? await WeatherService.shared.attribution
+        let temperature = low == high ? "\(Int(low))°C" : "\(Int(low))–\(Int(high))°C"
+        return DashboardWeatherHistory(conditions: conditions, temperature: temperature, source: attribution?.legalPageURL ?? fallbackWeather?.source)
+    }
+}
+
+struct DashboardSummarySheet: View {
+    let summary: DashboardSummary
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var systemScheme
+    @State private var city: String?
+    @Environment(\.modelContext) private var context
+    @State private var resolvedEndpoints = false
+    @State private var routeTitle = "从起点到终点"
+    @State private var customTitle: String?
+    @State private var titleDraft = ""
+    @State private var editingTitle = false
+    @State private var selectedTheme: RouteVideoTheme?
+    @State private var historicalWeather: DashboardWeatherHistory?
+    @State private var capture = ReviewMapCapture()
+    private struct CameraLayout: Equatable {
+        let size: CGSize
+        let visible: CGRect
+    }
+
+    @State private var pendingCenter: CLLocationCoordinate2D?
+    @State private var fittedHeaderHeight: CGFloat?
+    private let routeAspectRatio: CGFloat = 1.5
+    private var scheme: ColorScheme {
+        RouteVideoTheme.effective(selectedTheme, colorScheme: systemScheme) == .dark ? .dark : .light
+    }
+    private var distanceColor: Color {
+        scheme == .dark ? Color(red: 0, green: 0.74, blue: 0.97) : Color(red: 0, green: 0.37, blue: 0.54)
+    }
+    private var durationColor: Color {
+        scheme == .dark ? Color(red: 1, green: 0.87, blue: 0.12) : Color(red: 0.47, green: 0.35, blue: 0)
+    }
+    private var speedColor: Color {
+        scheme == .dark ? Color(red: 0.21, green: 0.89, blue: 0.87) : Color(red: 0, green: 0.40, blue: 0.39)
+    }
+    private var altitudeColor: Color {
+        scheme == .dark ? .green : Color(red: 0.09, green: 0.40, blue: 0.16)
+    }
+    private var weatherColor: Color {
+        scheme == .dark ? .orange : Color(red: 0.65, green: 0.29, blue: 0)
+    }
+    private var theme: DFKShareCardTheme { scheme == .dark ? .dark : .light }
+    @State private var shareImage: ShareActivityImage?
+    @State private var renderFailed = false
+
+    var body: some View {
+        NavigationStack {
+            GeometryReader { viewport in
+                ScrollViewReader { scroll in
+                    ScrollView {
+                        card(forSharing: false, headerLimit: viewport.size.height * 0.68, viewport: viewport.frame(in: .global))
+                            .clipShape(RoundedRectangle(cornerRadius: 20))
+                            .padding()
+                            .id(summary.id)
+                    }
+                    .onChange(of: viewport.size.width) {
+                        scroll.scrollTo(summary.id, anchor: .top)
+                    }
+                }
+            }
+            .navigationTitle("行程小结")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 10) {
+                    ExportThemePicker(title: "卡片外观", selection: $selectedTheme)
+                        .padding(.horizontal)
+                    Button(action: share) {
+                        Label("分享行程", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity)
+                    }
+                    .dfkPrimaryActionButtonStyle()
+                    .disabled(!summary.coordinates.isEmpty && !resolvedEndpoints && customTitle == nil)
+                    .padding(.horizontal)
+                    .padding(.bottom, 8)
+                }
+            }
+        }
+        .presentationDragIndicator(.visible)
+        .task(id: summary.id) {
+            guard let origin = summary.origin, let destination = summary.destination,
+                  let first = summary.coordinates.first, let last = summary.coordinates.last else { return }
+            let container = context.container
+            let saved = await Task.detached {
+                let places = (try? ModelContext(container).fetch(FetchDescriptor<Place>())) ?? []
+                return (LocationManager.matchedPlace(for: first, in: places)?.name,
+                        LocationManager.matchedPlace(for: last, in: places)?.name)
+            }.value
+            guard !Task.isCancelled else { return }
+            func name(_ saved: String?, _ resolved: String, _ location: CLLocation) -> String {
+                if let saved, !saved.isEmpty { return saved }
+                if !resolved.isEmpty, resolved != "未知位置" { return resolved }
+                return String(format: "%.4f°, %.4f°", location.coordinate.latitude, location.coordinate.longitude)
+            }
+            let startName = name(saved.0, "", origin)
+            let endName = name(saved.1, "", destination)
+            routeTitle = "从\(startName)到\(endName)"
+            resolvedEndpoints = saved.0?.isEmpty == false && saved.1?.isEmpty == false
+            let same = origin.coordinate.latitude == destination.coordinate.latitude &&
+                origin.coordinate.longitude == destination.coordinate.longitude
+            async let arrival: (name: String, city: String?)? = same ? nil : TimelineBuilder.resolveEndpoint(coordinate: destination.coordinate)
+            var start = await summary.originLookup?.value
+            if start?.name.isEmpty != false {
+                start = await TimelineBuilder.resolveEndpoint(coordinate: origin.coordinate)
+            }
+            guard !Task.isCancelled else { return }
+            city = start?.city
+            let resolvedStart = name(saved.0, start?.name ?? "", origin)
+            routeTitle = "从\(resolvedStart)到\(endName)"
+            let end = await arrival ?? start
+            guard !Task.isCancelled else { return }
+            city = start?.city ?? end?.city
+            if let originCity = start?.city, let endCity = end?.city, originCity != endCity {
+                city = "\(originCity) → \(endCity)"
+            }
+            routeTitle = "从\(resolvedStart)到\(name(saved.1, end?.name ?? "", destination))"
+            resolvedEndpoints = true
+        }
+        .alert("编辑行程标题", isPresented: $editingTitle) {
+            TextField("行程标题", text: $titleDraft)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                let title = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                customTitle = title.isEmpty ? nil : title
+            }
+        }
+        .task { historicalWeather = await summary.historicalWeather() }
+        .sheet(item: $shareImage) { item in
+            ActivityView(activityItems: [item.image])
+        }
+        .alert("图片生成失败，请重试", isPresented: $renderFailed) {
+            Button("好", role: .cancel) {}
+        }
+    }
+
+    private let cardPadding: CGFloat = 20
+
+    private func card(forSharing: Bool, mapImage: UIImage? = nil, headerLimit: CGFloat, viewport: CGRect? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                Color.clear.aspectRatio(routeAspectRatio, contentMode: .fit)
+                    .frame(maxWidth: .infinity, maxHeight: headerLimit)
+                .overlay {
+                    if summary.coordinates.isEmpty {
+                        Text("本次暂无定位轨迹").font(.caption)
+                            .padding(8).background(.regularMaterial, in: Capsule())
+                    }
+                }
+                .accessibilityLabel("本次出行轨迹地图")
+                VStack(alignment: .leading, spacing: 5) {
+                    if let city, !city.isEmpty {
+                        Label(city, systemImage: "location.circle.fill")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(customTitle ?? routeTitle)
+                            .font(.system(.title3, design: .rounded, weight: .semibold))
+                            .fixedSize(horizontal: false, vertical: true)
+                        if !forSharing {
+                            Button {
+                                titleDraft = customTitle ?? routeTitle
+                                editingTitle = true
+                            } label: {
+                                Image(systemName: "pencil").font(.caption.weight(.semibold))
+                            }
+                            .dfkCircleGlassButtonStyle(diameter: 24)
+                            .accessibilityLabel("编辑行程标题")
+                        }
+                    }
+                    Text(summary.range).font(.subheadline).foregroundStyle(.secondary)
+                }
+                .padding(cardPadding)
+                Grid(alignment: .topLeading, horizontalSpacing: 16, verticalSpacing: 14) {
+                    GridRow {
+                        statistic("累计里程", summary.distance, unit: "km", color: distanceColor)
+                        statistic("出行时长", summary.duration, color: durationColor)
+                    }
+                    GridRow {
+                        statistic("平均速度", summary.average, unit: "km/h", color: speedColor)
+                        statistic("最高速度", summary.highest, unit: "km/h", color: speedColor)
+                    }
+                    GridRow {
+                        statistic("平均海拔", summary.altitude, unit: "m", color: altitudeColor)
+                        if let historicalWeather = historicalWeather ?? summary.fallbackWeather {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Group {
+                                    if let time = historicalWeather.forecastTime {
+                                        Text("\(time, style: .time) 预报")
+                                    } else {
+                                        Text("沿途天气")
+                                    }
+                                }
+                                .font(.caption).foregroundStyle(.secondary)
+                                HStack(spacing: 4) {
+                                    ForEach(historicalWeather.conditions) { condition in
+                                        DashboardWeatherIcon(symbol: condition.id, description: condition.description, renderingMode: .monochrome)
+                                    }
+                                    Text(historicalWeather.temperature)
+                                }
+                                .foregroundStyle(weatherColor)
+                                .font(.headline.monospacedDigit())
+                                .accessibilityElement(children: .combine)
+
+                                Group {
+                                    if !forSharing, let source = historicalWeather.source {
+                                        Link(" Weather", destination: source)
+                                            .accessibilityLabel("Apple Weather 数据来源")
+                                    } else {
+                                        Text(" Weather")
+                                    }
+                                }
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                .padding(cardPadding)
+                .background(theme.foreground.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
+                .padding(.horizontal, 12)
+                .padding(.bottom, 12)
+            }
+            .background {
+                GeometryReader { geometry in
+                    let frame = geometry.frame(in: .global)
+                    let header = CGRect(origin: frame.origin, size: CGSize(
+                        width: frame.width, height: min(headerLimit, frame.height, frame.width / routeAspectRatio)))
+                    let exposed = header.intersection(viewport ?? header)
+                    routeBackdrop(mapImage: mapImage, headerHeight: header.height, layout: CameraLayout(size: geometry.size,
+                        visible: exposed.offsetBy(dx: -frame.minX, dy: -frame.minY)))
+                }
+            }
+            if forSharing {
+                Divider()
+                DFKShareTemplateStyle(displayScale: 1 / 3, brandName: DFKShareCardPayload.defaultBrandName,
+                                      brandSlogan: summary.brandSlogan)
+                    .footer(qrCode: ShareCardQRCode(scale: 1 / 3, dark: scheme == .dark),
+                            foreground: theme.foreground, secondary: theme.secondary)
+                    .padding(cardPadding)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .foregroundStyle(theme.foreground)
+        .background(theme.background)
+        .environment(\.colorScheme, scheme)
+    }
+
+    private func routeBackdrop(mapImage: UIImage?, headerHeight: CGFloat, layout: CameraLayout) -> some View {
+        let size = layout.size
+        return Group {
+            if let mapImage {
+                Image(uiImage: mapImage).resizable()
+            } else {
+                Map(initialPosition: .automatic, interactionModes: []) {
+                    BrowseMapRoutes(routes: summary.routes)
+                    if let first = summary.coordinates.first {
+                        Annotation("起点", coordinate: first) { TransportEndpointIcon(isStart: true) }.annotationTitles(.hidden)
+                    }
+                    if summary.coordinates.count > 1, let last = summary.coordinates.last {
+                        Annotation("终点", coordinate: last) { TransportEndpointIcon(isStart: false) }.annotationTitles(.hidden)
+                    }
+                }
+                .mapStyle(BrowseMapSettings.shared.value.mapStyle(elevation: .automatic, pointsOfInterest: .all))
+                .onMapCameraChange(frequency: .onEnd) { _ in
+                    guard let center = pendingCenter, let area = capture.area,
+                          let map = capture.mapView else { return }
+                    pendingCenter = nil
+                    let actual = map.convert(center, toPointTo: map)
+                    let target = area.convert(CGPoint(x: layout.visible.midX, y: layout.visible.midY), to: map)
+                    let dx = actual.x - target.x
+                    let dy = actual.y - target.y
+                    guard hypot(dx, dy) > 1 else { return }
+                    let current = map.convert(map.centerCoordinate, toPointTo: map)
+                    map.setCenter(map.convert(CGPoint(x: current.x + dx, y: current.y + dy),
+                                              toCoordinateFrom: map), animated: true)
+                }
+                .task(id: layout) {
+                    fittedHeaderHeight = headerHeight
+                    pendingCenter = nil
+                    let visible = layout.visible
+                    guard !visible.isNull, visible.width > 1, visible.height > 1 else { return }
+                    let rect = await Task.detached { [coordinates = summary.coordinates] in
+                        FootprintCameraFraming.mapRect(coordinates: coordinates, viewport: visible.size,
+                                                       visibleRect: CGRect(origin: .zero, size: visible.size))
+                    }.value
+                    guard let rect else { return }
+                    // Rotation can update SwiftUI's geometry before MapKit lays out its view.
+                    while !Task.isCancelled {
+                        if let area = capture.area, let map = capture.mapView,
+                           abs(area.bounds.width - size.width) < 1,
+                           abs(area.bounds.height - size.height) < 1 {
+                            map.layoutIfNeeded()
+                            let target = area.convert(visible, to: map).intersection(map.bounds)
+                            if !target.isEmpty, !target.isNull,
+                               abs(target.width - visible.width) < 1,
+                               abs(target.height - visible.height) < 1 {
+                                let padding = UIEdgeInsets(top: target.minY - map.bounds.minY,
+                                    left: target.minX - map.bounds.minX,
+                                    bottom: map.bounds.maxY - target.maxY, right: map.bounds.maxX - target.maxX)
+                                pendingCenter = MKMapPoint(x: rect.midX, y: rect.midY).coordinate
+                                map.setVisibleMapRect(rect, edgePadding: padding, animated: true)
+                                break
+                            }
+                        }
+                        do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+                    }
+                }
+                .background(ReviewMapCaptureArea(capture: capture))
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .overlay {
+            VStack(spacing: 0) {
+                Color.clear.frame(height: max(0, headerHeight - 36))
+                LinearGradient(colors: [.clear, theme.background.opacity(0.84)],
+                               startPoint: .top, endPoint: .bottom)
+                    .frame(height: 76)
+                theme.background.opacity(0.84)
+            }
+            .allowsHitTesting(false)
+        }
+    }
+
+    private func statistic(_ label: String, _ value: String, unit: String? = nil, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text(value).font(.system(.title2, design: .rounded, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(color)
+                if let unit { Text(unit).font(.caption).foregroundStyle(.secondary) }
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @MainActor private func share() {
+        guard let map = capture.mapImage() else { renderFailed = true; return }
+        let renderer = ImageRenderer(content: card(forSharing: true, mapImage: map, headerLimit: fittedHeaderHeight ?? map.size.width / routeAspectRatio).frame(width: map.size.width).fixedSize(horizontal: false, vertical: true))
+        renderer.scale = 3
+        renderer.isOpaque = true
+        renderer.colorMode = .nonLinear
+        var image: UIImage?
+        renderer.render(rasterizationScale: renderer.scale) { size, draw in
+            let scale = renderer.scale
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let bitmap = CGContext(data: nil, width: Int(ceil(size.width * scale)),
+                                         height: Int(ceil(size.height * scale)), bitsPerComponent: 8,
+                                         bytesPerRow: 0, space: space,
+                                         bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return }
+            bitmap.scaleBy(x: scale, y: scale)
+            draw(bitmap)
+            if let cgImage = bitmap.makeImage() {
+                image = UIImage(cgImage: cgImage, scale: scale, orientation: .up)
+            }
+        }
+        guard let image else { renderFailed = true; return }
+        shareImage = ShareActivityImage(image: image)
     }
 }

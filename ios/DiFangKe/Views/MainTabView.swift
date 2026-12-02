@@ -83,6 +83,8 @@ struct MainTabView: View {
     @State private var selectedTab: Tab = .records
     @Environment(LocationManager.self) private var locationManager
     @State private var showingDashboard = false
+    @State private var pendingDashboardSummary: DashboardSummary?
+    @State private var dashboardSummary: DashboardSummary?
     @State private var isPresented = true
     @State private var presentationDetent: PresentationDetent = .medium
     /// A sheet stacked on the records sheet (calendar, footprint detail) is
@@ -151,8 +153,17 @@ struct MainTabView: View {
                 }
             }
         }
-        .fullScreenCover(isPresented: $showingDashboard) {
-            FootprintDashboard(locationManager: locationManager)
+        .fullScreenCover(isPresented: $showingDashboard, onDismiss: {
+            dashboardSummary = pendingDashboardSummary
+            pendingDashboardSummary = nil
+        }) {
+            FootprintDashboard(locationManager: locationManager) { summary in
+                pendingDashboardSummary = summary
+                showingDashboard = false
+            }
+        }
+        .sheet(item: $dashboardSummary) { summary in
+            DashboardSummarySheet(summary: summary)
         }
         .onOpenURL(perform: handleTripDeepLink)
     }
@@ -307,7 +318,7 @@ struct MainTabView: View {
                 }
 
                 RecordSheetContainer(
-                    isActive: selectedTab == .records && !showingDashboard,
+                    isActive: selectedTab == .records && !showingDashboard && pendingDashboardSummary == nil && dashboardSummary == nil,
                     detent: presentationDetent,
                     onFullHeightStackedSheetChange: { hasFullHeightStackedSheet = $0 }
                 ) {

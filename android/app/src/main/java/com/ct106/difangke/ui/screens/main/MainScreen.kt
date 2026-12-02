@@ -9,7 +9,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -107,7 +107,8 @@ fun MainScreen(
     destination: TimelineDestination? = null,
     onDestinationConsumed: () -> Unit = {},
     onNavigateToRawPoints: (Date) -> Unit,
-    onNavigateToPlaces: () -> Unit
+    onNavigateToPlaces: () -> Unit,
+    onOpenDashboard: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val isTrackingEnabled by viewModel.isTrackingEnabled.collectAsState()
@@ -186,7 +187,8 @@ fun MainScreen(
         destination = destination,
         onDestinationConsumed = onDestinationConsumed,
         onNavigateToRawPoints = onNavigateToRawPoints,
-        onNavigateToPlaces = onNavigateToPlaces
+        onNavigateToPlaces = onNavigateToPlaces,
+        onOpenDashboard = onOpenDashboard
     )
 
     if (showBackgroundRationale) {
@@ -252,7 +254,8 @@ private fun ContinuousTimelineScreen(
     destination: TimelineDestination?,
     onDestinationConsumed: () -> Unit,
     onNavigateToRawPoints: (Date) -> Unit,
-    onNavigateToPlaces: () -> Unit
+    onNavigateToPlaces: () -> Unit,
+    onOpenDashboard: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -422,17 +425,25 @@ private fun ContinuousTimelineScreen(
         val largePx = with(density) { (maxHeight - topMargin).toPx() }
         var detent by remember { mutableStateOf(SheetDetent.MEDIUM) }
         var dragHeightPx by remember { mutableStateOf<Float?>(null) }
+        var startDayPlayback by remember { mutableStateOf<(() -> Unit)?>(null) }
+        // Keep drag position separate from the detent animation so releasing
+        // always settles to a real detent, including when it is the same
+        // detent the sheet had before the drag began.
+        val sheetHeightAnimation = remember { Animatable(mediumPx) }
         fun detentPx(d: SheetDetent) = when (d) {
             SheetDetent.COLLAPSED -> collapsedPx
             SheetDetent.MEDIUM -> mediumPx
             SheetDetent.LARGE -> largePx
         }
-        val animatedHeightPx by animateFloatAsState(
-            targetValue = detentPx(detent),
-            animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
-            label = "timeline_sheet_detent"
-        )
-        val sheetHeightPx = dragHeightPx ?: animatedHeightPx
+        LaunchedEffect(detent, collapsedPx, mediumPx, largePx) {
+            if (dragHeightPx == null) {
+                sheetHeightAnimation.animateTo(
+                    detentPx(detent),
+                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
+                )
+            }
+        }
+        val sheetHeightPx = dragHeightPx ?: sheetHeightAnimation.value
         val sheetHeight = with(density) { sheetHeightPx.toDp() }
         val isCollapsed = detent == SheetDetent.COLLAPSED && dragHeightPx == null
 
@@ -456,6 +467,7 @@ private fun ContinuousTimelineScreen(
                 // iOS handleMapInteraction: touching the map minimizes the timeline.
                 if (selection == null && detent != SheetDetent.COLLAPSED) detent = SheetDetent.COLLAPSED
             },
+            onPlaybackLauncherChanged = { startDayPlayback = it },
             onSelect = { selection = it }
         )
 
@@ -473,13 +485,25 @@ private fun ContinuousTimelineScreen(
                 Column(Modifier.fillMaxSize()) {
                     SheetDragHandle(
                         onDrag = { delta ->
-                            val current = dragHeightPx ?: detentPx(detent)
+                            val current = dragHeightPx ?: sheetHeightAnimation.value
                             dragHeightPx = (current - delta).coerceIn(collapsedPx, largePx)
                         },
                         onDragEnd = {
-                            val h = dragHeightPx ?: detentPx(detent)
-                            detent = SheetDetent.entries.minBy { kotlin.math.abs(detentPx(it) - h) }
-                            dragHeightPx = null
+                            val h = dragHeightPx ?: sheetHeightAnimation.value
+                            val target = SheetDetent.entries.minBy { kotlin.math.abs(detentPx(it) - h) }
+                            scope.launch {
+                                sheetHeightAnimation.snapTo(h)
+                                dragHeightPx = null
+                                // Do not rely on a detent-state change here:
+                                // when target == detent, LaunchedEffect would
+                                // not rerun and the sheet would remain at the
+                                // finger position instead of snapping.
+                                sheetHeightAnimation.animateTo(
+                                    detentPx(target),
+                                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
+                                )
+                                detent = target
+                            }
                         }
                     )
                     val previousDate = adjacentRecordedDate(forward = false)
@@ -493,7 +517,15 @@ private fun ContinuousTimelineScreen(
                         onViewRawPoints = { onNavigateToRawPoints(activeDate) },
                         onRebuild = { showRebuildAlert = true },
                         onShareCurrentDate = { shareRequest = ShareCardRequest.Timeline(activeDate, activeDate) },
-                        onShareRange = { showShareRangePicker = true }
+                        onShareRange = { showShareRangePicker = true },
+                        onPlayDay = startDayPlayback?.let { start ->
+                            {
+                                // iOS collapses the timeline before day
+                                // playback so the map becomes the scene.
+                                detent = SheetDetent.COLLAPSED
+                                start()
+                            }
+                        }
                     )
                     // iOS keeps the scroll view mounted while collapsed so its
                     // offset survives re-expansion, but renders it transparent.
@@ -527,6 +559,7 @@ private fun ContinuousTimelineScreen(
                             },
                             rowActions = ::rowActions,
                             onRequestArrival = { showArrivalConfirmation = true },
+                            onOpenDashboard = onOpenDashboard,
                             onAddImportantPlace = onNavigateToPlaces,
                             onDismissImportantPlaceGuide = {
                                 isImportantPlaceGuideDismissed = true
@@ -744,7 +777,8 @@ private fun TimelineSheetHeader(
     onViewRawPoints: () -> Unit,
     onRebuild: () -> Unit,
     onShareCurrentDate: () -> Unit,
-    onShareRange: () -> Unit
+    onShareRange: () -> Unit,
+    onPlayDay: (() -> Unit)?
 ) {
     var showDateMenu by remember { mutableStateOf(false) }
     val displayDates = headerDates.sortedBy { it.time }
@@ -777,6 +811,13 @@ private fun TimelineSheetHeader(
             Icon(Icons.Default.ChevronLeft, contentDescription = "上一天")
         }
         Spacer(Modifier.weight(1f))
+        // iOS keeps the day-level play action beside the date, rather than
+        // mixing it into the map's persistent controls.
+        if (onPlayDay != null) {
+            IconButton(onClick = onPlayDay, modifier = Modifier.size(44.dp)) {
+                Icon(Icons.Default.PlayCircle, contentDescription = "播放当天路线", tint = MaterialTheme.colorScheme.primary)
+            }
+        }
         Box {
             Column(
                 modifier = Modifier
@@ -864,6 +905,7 @@ private fun ContinuousTimelineList(
     onViewportChanged: (visible: Set<Date>, header: List<Date>, bottom: Date?) -> Unit,
     rowActions: (TimelineItem) -> RowActions,
     onRequestArrival: () -> Unit,
+    onOpenDashboard: () -> Unit,
     onAddImportantPlace: () -> Unit,
     onDismissImportantPlaceGuide: () -> Unit
 ) {
@@ -940,6 +982,7 @@ private fun ContinuousTimelineList(
                     showsImportantPlaceGuide = showsImportantPlaceGuide,
                     rowActions = rowActions,
                     onRequestArrival = onRequestArrival,
+                    onOpenDashboard = onOpenDashboard,
                     onAddImportantPlace = onAddImportantPlace,
                     onDismissImportantPlaceGuide = onDismissImportantPlaceGuide
                 )
@@ -993,6 +1036,7 @@ private fun TimelineDaySection(
     showsImportantPlaceGuide: Boolean,
     rowActions: (TimelineItem) -> RowActions,
     onRequestArrival: () -> Unit,
+    onOpenDashboard: () -> Unit,
     onAddImportantPlace: () -> Unit,
     onDismissImportantPlaceGuide: () -> Unit
 ) {
@@ -1039,7 +1083,8 @@ private fun TimelineDaySection(
         CurrentStayTimelineRow(
             trackingState = trackingState,
             places = allPlaces,
-            onRequestArrival = onRequestArrival
+            onRequestArrival = onRequestArrival,
+            onOpenDashboard = onOpenDashboard
         )
         if (showsImportantPlaceGuide) {
             ImportantPlaceGuide(onAdd = onAddImportantPlace, onDismiss = onDismissImportantPlaceGuide)

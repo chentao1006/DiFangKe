@@ -1,5 +1,6 @@
 package com.ct106.difangke.service.tracking
 
+import com.ct106.difangke.ui.screens.main.timelinePlaybackDelays
 import java.util.TimeZone
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -16,6 +17,41 @@ class LiveTrackingLogicTest {
     /** Offset north by [meters]. */
     private fun fix(sec: Long, northMeters: Double = 0.0, acc: Double = 10.0, speed: Double = 0.0) =
         TrackingFix(t0 + sec * 1000, baseLat + northMeters / 111_195.0, baseLon, acc, speed)
+
+    @Test fun playbackDelaysPreserveRelativeRecordedTime() {
+        val delays = timelinePlaybackDelays(listOf(1_000L, 2_000L, 5_000L))
+        assertEquals(3, delays.size)
+        // The latter three-second interval receives a larger preview share
+        // than the first one-second interval, independent of wall-clock scale.
+        assertTrue(delays[1] > delays[0])
+    }
+
+    @Test fun playbackDelaysFallBackForMissingTime() {
+        val delays = timelinePlaybackDelays(listOf(null, null, null))
+        assertEquals(3, delays.size)
+        assertEquals(delays[0], delays[1])
+    }
+
+    @Test fun groundSpeedRequiresAnotherFixBeforeRising() {
+        val meter = GroundSpeedMeter(freshnessSeconds = 30.0, maximumAcceleration = 12.0)
+        val stopped = fix(0, speed = 0.0)
+        assertEquals(0.0, meter.accept(stopped, null), 0.001)
+        val fast = fix(5, northMeters = 100.0, speed = 30.0)
+        assertEquals(0.0, meter.accept(fast, stopped), 0.001)
+        val corroborating = fix(10, northMeters = 250.0, speed = 30.0)
+        assertEquals(30.0, meter.accept(corroborating, fast), 0.001)
+    }
+
+    @Test fun groundSpeedSubtractsAccuracyWhenReportedSpeedIsUnavailable() {
+        val meter = GroundSpeedMeter()
+        val first = fix(0, acc = 10.0, speed = -1.0)
+        meter.accept(first, null)
+        val second = fix(10, northMeters = 120.0, acc = 10.0, speed = -1.0)
+        meter.accept(second, first)
+        val third = fix(20, northMeters = 240.0, acc = 10.0, speed = -1.0)
+        // 120 m less two 10 m accuracy radii, over ten seconds.
+        assertEquals(10.0, meter.accept(third, second), 0.1)
+    }
 
     // ── Pre-filter ──
 

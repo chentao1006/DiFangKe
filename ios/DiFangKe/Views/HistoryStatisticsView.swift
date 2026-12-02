@@ -6483,13 +6483,18 @@ private struct ReviewPlaceView: View {
 }
 
 @MainActor
-private final class ReviewMapCapture {
+final class ReviewMapCapture {
     weak var area: UIView?
 
-    func currentImage(title: String) -> UIImage? {
+    var mapView: MKMapView? {
         guard let area, let window = area.window,
               let map = RouteMapNativeGestureObserver.Coordinator.nearestMapView(to: area),
               map.window === window else { return nil }
+        return map
+    }
+
+    func mapImage() -> UIImage? {
+        guard let area, let window = area.window, let map = mapView else { return nil }
         let frame = area.convert(area.bounds, to: map).intersection(map.bounds)
         guard !frame.isNull, !frame.isEmpty else { return nil }
 
@@ -6503,7 +6508,11 @@ private final class ReviewMapCapture {
             context.cgContext.translateBy(x: -frame.minX, y: -frame.minY)
             captured = map.drawHierarchy(in: map.bounds, afterScreenUpdates: true)
         }
-        guard captured else { return nil }
+        return captured ? image : nil
+    }
+
+    func currentImage(title: String) -> UIImage? {
+        guard let image = mapImage() else { return nil }
 
         let style = DFKShareTemplateStyle(displayScale: 1.0 / 3,
                                           brandName: DFKShareCardPayload.defaultBrandName,
@@ -6514,16 +6523,16 @@ private final class ReviewMapCapture {
                 .padding(12)
             Image(uiImage: image)
                 .resizable()
-                .frame(width: frame.width, height: frame.height)
+                .frame(width: image.size.width, height: image.size.height)
             style.footer(qrCode: Image("ShareQRCode").resizable().interpolation(.none).scaledToFit(),
                          foreground: .black, secondary: .gray)
                 .padding(12)
         }
-        .frame(width: frame.width)
+        .frame(width: image.size.width)
         .foregroundStyle(.black)
         .background(Color.white)
         let renderer = ImageRenderer(content: card)
-        renderer.scale = format.scale
+        renderer.scale = image.scale
         return renderer.uiImage
     }
 
@@ -6535,7 +6544,7 @@ private final class ReviewMapCapture {
     }
 }
 
-private struct ReviewMapCaptureArea: UIViewRepresentable {
+struct ReviewMapCaptureArea: UIViewRepresentable {
     let capture: ReviewMapCapture
 
     func makeUIView(context: Context) -> UIView {
@@ -6566,13 +6575,8 @@ struct FullReviewMapView: View {
     
     @State private var position: MapCameraPosition
     
-    private struct SharedImage: Identifiable {
-        let id = UUID()
-        let image: UIImage
-    }
-
     @State private var capture = ReviewMapCapture()
-    @State private var sharedImage: SharedImage?
+    @State private var sharedImage: ShareActivityImage?
     @State private var captureFailed = false
 
     fileprivate init(
@@ -6631,7 +6635,7 @@ struct FullReviewMapView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
                         if let image = capture.currentImage(title: title) {
-                            sharedImage = SharedImage(image: image)
+                            sharedImage = ShareActivityImage(image: image)
                         } else {
                             captureFailed = true
                         }

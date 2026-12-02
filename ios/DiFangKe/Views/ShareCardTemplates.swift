@@ -6,10 +6,10 @@ import UIKit
 /// Footprint shares (one stay or a stretch of everyday life): what the time
 /// was spent on, rather than where the route went.
 enum DFKFootprintShareTemplate: String, CaseIterable, Identifiable {
-    case dial
     case nightMap
-    case receipt
     case foldedMap
+    case dial
+    case receipt
     case polaroid
     case postcard
 

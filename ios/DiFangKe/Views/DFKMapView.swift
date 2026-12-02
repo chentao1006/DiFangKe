@@ -1417,6 +1417,22 @@ struct DFKMapPlaybackOverlay: @unchecked Sendable {
     let highlightedRoutes: BrowseRouteBatch
     let stopMarkers: [DayRoutePlaybackStopMarker]
     let revealedStopCount: Int
+
+    /// Markers from completed stops, excluding a previously visited stop at
+    /// the active stay. The playback marker owns that location while its
+    /// elapsed-time badge is visible, so the badge remains the topmost
+    /// annotation instead of being visually covered by an older footprint.
+    var visibleStopMarkers: [DayRoutePlaybackStopMarker] {
+        let revealedMarkers = stopMarkers.filter { $0.stopIndex < revealedStopCount }
+        guard isStop else { return revealedMarkers }
+
+        let activeLocation = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+        let sameStayRadius = max(AppConfig.shared.stayExitDistanceThreshold, 0)
+        return revealedMarkers.filter { marker in
+            let markerLocation = CLLocation(latitude: marker.coordinate.latitude, longitude: marker.coordinate.longitude)
+            return markerLocation.distance(from: activeLocation) > sameStayRadius
+        }
+    }
 }
 
 struct RouteTransportMarker: View {
@@ -2789,17 +2805,15 @@ struct DFKMapView: View {
     @MapContentBuilder
     private func playbackMapContent() -> some MapContent {
         if let playbackOverlay {
-            ForEach(playbackOverlay.stopMarkers) { marker in
-                if marker.stopIndex < playbackOverlay.revealedStopCount {
-                    Annotation("", coordinate: marker.coordinate, anchor: .bottom) {
-                        standardFootprintMarker(
-                            activityColor: marker.colorHex.flatMap { Color(hex: $0) } ?? .gray,
-                            iconName: marker.symbolName,
-                            photoImage: nil,
-                            duration: marker.duration
-                        )
-                        .mapAnnotationLayer(MapAnnotationLayer.footprint)
-                    }
+            ForEach(playbackOverlay.visibleStopMarkers) { marker in
+                Annotation("", coordinate: marker.coordinate, anchor: .bottom) {
+                    standardFootprintMarker(
+                        activityColor: marker.colorHex.flatMap { Color(hex: $0) } ?? .gray,
+                        iconName: marker.symbolName,
+                        photoImage: nil,
+                        duration: marker.duration
+                    )
+                    .mapAnnotationLayer(MapAnnotationLayer.footprint)
                 }
             }
             if !centersPlaybackMarkerOnScreen, !playbackOverlay.isMarkerHidden {

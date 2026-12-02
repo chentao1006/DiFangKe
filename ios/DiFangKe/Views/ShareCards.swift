@@ -63,6 +63,36 @@ private struct DFKAutoSelectingTextView: UIViewRepresentable {
     }
 }
 
+struct ShareCardQRCode: View {
+    let scale: CGFloat
+    let dark: Bool
+    private func s(_ value: CGFloat) -> CGFloat { value * scale }
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: s(16))
+                .fill(Color.white.opacity(0.98))
+            if let image = UIImage(named: "ShareQRCode") {
+                Image(uiImage: image)
+                    .resizable()
+                    .interpolation(.none)
+                    .scaledToFit()
+                    .padding(s(9))
+            } else {
+                Image("ShareQRCode")
+                    .resizable()
+                    .interpolation(.none)
+                    .scaledToFit()
+                    .padding(s(9))
+            }
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: s(16))
+                .stroke(Color.black.opacity(0.08), lineWidth: max(1, s(1)))
+        )
+        .shadow(color: .black.opacity(dark ? 0.24 : 0.10), radius: s(10), x: 0, y: s(4))
+    }
+}
+
 enum DFKShareCardTheme: String, CaseIterable, Identifiable {
     case light
     case dark
@@ -2240,28 +2270,7 @@ struct DFKShareCardView: View {
     }
 
     private var qrCode: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: s(16))
-                .fill(Color.white.opacity(0.98))
-            if let image = UIImage(named: "ShareQRCode") {
-                Image(uiImage: image)
-                    .resizable()
-                    .interpolation(.none)
-                    .scaledToFit()
-                    .padding(s(9))
-            } else {
-                Image("ShareQRCode")
-                    .resizable()
-                    .interpolation(.none)
-                    .scaledToFit()
-                    .padding(s(9))
-            }
-        }
-        .overlay(
-            RoundedRectangle(cornerRadius: s(16))
-                .stroke(Color.black.opacity(0.08), lineWidth: max(1, s(1)))
-        )
-        .shadow(color: .black.opacity(usesDarkMapStyle ? 0.24 : 0.10), radius: s(10), x: 0, y: s(4))
+        ShareCardQRCode(scale: s(1), dark: usesDarkMapStyle)
     }
 
     private var subtleBackground: some View {

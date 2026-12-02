@@ -40,6 +40,9 @@
 	<real>10</real>
 	<!-- 行进速度刷新周期（秒） -->
 	<key>DASHBOARD_SPEED_REFRESH_SECONDS</key>
+	<real>0.1</real>
+	<!-- 速度中值滤波和剧烈晃动抑制窗口（秒） -->
+	<key>DASHBOARD_SPEED_FILTER_SECONDS</key>
 	<real>0.5</real>
 	<!-- 行进动画允许的最大加速度变化（m/s²） -->
 	<key>DASHBOARD_MAX_MOTION_ACCELERATION_MPS2</key>
@@ -159,7 +162,7 @@
 	<integer>1280</integer>
 	<!-- 路线视频导出的帧率（fps） -->
 	<key>ROUTE_VIDEO_EXPORT_FRAME_RATE</key>
-	<integer>18</integer>
+	<integer>15</integer>
 	<!-- 路线视频导出的平均码率（bps） -->
 	<key>ROUTE_VIDEO_EXPORT_BIT_RATE</key>
 	<integer>4000000</integer>
@@ -171,7 +174,7 @@
 	<real>0.14</real>
 	<!-- 地图快照相对显示尺寸的缩放倍数 -->
 	<key>ROUTE_VIDEO_EXPORT_MAP_SNAPSHOT_SCALE</key>
-	<real>1.5</real>
+	<real>1.25</real>
 	<!-- 路线视频中地点标记的缩放倍数 -->
 	<key>ROUTE_VIDEO_EXPORT_MARKER_SCALE</key>
 	<real>2.0</real>

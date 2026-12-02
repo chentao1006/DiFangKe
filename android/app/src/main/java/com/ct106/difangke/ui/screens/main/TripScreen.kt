@@ -3,6 +3,7 @@
 package com.ct106.difangke.ui.screens.main
 
 import android.content.Context
+import android.content.Intent
 import android.location.Location
 import android.icu.text.AlphabeticIndex
 import androidx.activity.compose.BackHandler
@@ -79,6 +80,7 @@ import com.ct106.difangke.data.prefs.AppPreferences
 import com.ct106.difangke.service.TripScanWorker
 import com.ct106.difangke.service.GeocodeService
 import com.ct106.difangke.service.LocationTrackingService
+import com.ct106.difangke.service.OpenAIService
 import com.ct106.difangke.ui.components.getIconForName
 import com.ct106.difangke.ui.components.timelineTransportIcon
 import com.ct106.difangke.ui.components.FootprintMapMarker
@@ -89,6 +91,7 @@ import com.ct106.difangke.ui.components.prepareFootprintMarkers
 import com.ct106.difangke.ui.screens.detail.FootprintDetailContent
 import com.ct106.difangke.ui.theme.DfkAccent
 import com.ct106.difangke.ui.share.GeoPoint
+import com.ct106.difangke.ui.share.RouteVideoExportSheet
 import com.ct106.difangke.ui.share.ShareMapSnapshotter
 import com.ct106.difangke.ui.share.sharePoints
 import com.tencent.tencentmap.mapsdk.maps.CameraUpdateFactory
@@ -2267,9 +2270,18 @@ private fun TripDetailScreen(
     }
     val cities = detail.cities
     val items = detail.items
+    val canPlayRoute = items.count { it.kindRaw == "stop" && it.latitude != null && it.longitude != null } > 1 ||
+        items.any { it.sourceTransportRecordID != null }
+    val shareText by produceState("", trip, detail) {
+        value = withContext(Dispatchers.Default) { tripShareText(trip, detail) }
+    }
     val scope = rememberCoroutineScope()
     var selectedTimelineItem by remember { mutableStateOf<TripItemEntity?>(null) }
     var selectedFootprintID by remember { mutableStateOf<String?>(null) }
+    var routePlaybackRequest by remember { mutableIntStateOf(0) }
+    var isRoutePlaybackRunning by remember { mutableStateOf(false) }
+    var routeForVideo by remember { mutableStateOf(emptyList<GeoPoint>()) }
+    var showingRouteVideoExport by remember { mutableStateOf(false) }
     val sheetState = rememberStandardBottomSheetState(initialValue = SheetValue.Expanded, skipHiddenState = true)
     val sheetScrollState = rememberScrollState()
     val detailSheetHeight = LocalConfiguration.current.screenHeightDp.dp * 0.5f
@@ -2350,10 +2362,40 @@ private fun TripDetailScreen(
                 transportRecords = transportRecords,
                 selectedItem = selectedTimelineItem,
                 bottomPaddingPx = detailSheetHeightPx,
+                playbackRequest = routePlaybackRequest,
+                onPlaybackStateChange = { isRoutePlaybackRunning = it },
+                onRoutePrepared = { routeForVideo = it },
                 onOpenFootprint = { footprintID -> selectedFootprintID = footprintID }
             )
             Row(Modifier.fillMaxWidth().statusBarsPadding().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                 FloatingActionButton(onClick = onBack, modifier = Modifier.size(44.dp)) { Icon(Icons.Default.ArrowBack, "返回") }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FloatingActionButton(
+                        onClick = {
+                            context.startActivity(Intent.createChooser(
+                                Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, shareText)
+                                },
+                                "分享行程"
+                            ))
+                        },
+                        modifier = Modifier.size(44.dp)
+                    ) { Icon(Icons.Default.Share, "分享行程") }
+                    FloatingActionButton(
+                        onClick = { if (routeForVideo.size > 1) showingRouteVideoExport = true },
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Icon(Icons.Default.Movie, "导出路线视频")
+                    }
+                    FloatingActionButton(
+                        onClick = { if (canPlayRoute && !isRoutePlaybackRunning) routePlaybackRequest++ },
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        if (isRoutePlaybackRunning) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        else Icon(Icons.Default.PlayArrow, "播放行程路线")
+                    }
+                }
             }
         }
     }
@@ -2361,6 +2403,9 @@ private fun TripDetailScreen(
         Dialog(onDismissRequest = { showingEditor = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
             TripEditorScreen(trip = trip, activityTypes = activityTypes, dao = dao, onDismiss = { showingEditor = false })
         }
+    }
+    if (showingRouteVideoExport) {
+        RouteVideoExportSheet(routeForVideo, trip.title) { showingRouteVideoExport = false }
     }
     selectedFootprintID?.let { footprintID ->
         ModalBottomSheet(
@@ -2375,6 +2420,24 @@ private fun TripDetailScreen(
                 modifier = Modifier.fillMaxWidth(),
                 showMap = false
             )
+        }
+    }
+}
+
+/** Uses the prepared trip snapshot so the share action never queries Room on the main thread. */
+private fun tripShareText(trip: TripEntity, detail: TripDetailModel): String = buildString {
+    append(trip.title.ifBlank { "我的出行" })
+    append('\n').append(formatRange(trip.plannedStartDay, trip.plannedEndDay))
+    trip.notes.trim().takeIf(String::isNotBlank)?.let { append("\n").append(it) }
+    detail.dayRows.forEachIndexed { index, (day, rows) ->
+        append("\n\n第").append(index + 1).append("天 · ")
+            .append(SimpleDateFormat("M月d日", Locale.SIMPLIFIED_CHINESE).format(day.day))
+        val cities = detail.cities.filter { it.tripDayID == day.id }
+            .sortedBy { it.orderIndex }.joinToString("、") { it.cityName }
+        if (cities.isNotBlank()) append(" · ").append(cities)
+        rows.forEach { row ->
+            append("\n• ").append(plannedItemTitle(row.item))
+            plannedItemAddress(row.item)?.let { address -> append("（").append(address).append("）") }
         }
     }
 }
@@ -2627,6 +2690,7 @@ private fun TripEditorScreen(
     var pendingShorterEnd by remember { mutableStateOf<Date?>(null) }
     var saving by remember { mutableStateOf(false) }
     var saveError by remember { mutableStateOf<String?>(null) }
+    var showingAiOptimizer by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var draggedDraftItemID by remember { mutableStateOf<String?>(null) }
     var draggedDraftOffsetY by remember { mutableFloatStateOf(0f) }
@@ -2665,6 +2729,11 @@ private fun TripEditorScreen(
                     },
                     navigationIcon = { IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "取消") } },
                     actions = {
+                        if (editsPlan && draftLoaded) {
+                            IconButton(onClick = { showingAiOptimizer = true }) {
+                                Icon(Icons.Default.AutoAwesome, "智能优化行程")
+                            }
+                        }
                         TextButton(enabled = draftLoaded && !saving, onClick = {
                             saving = true
                             scope.launch {
@@ -3040,6 +3109,128 @@ private fun TripEditorScreen(
             if (index >= 0) draftItems[index] = item
             draftDirty = true
             itemTarget = null
+        }
+    }
+    if (showingAiOptimizer) {
+        val itinerary by produceState("", daysSnapshot, citiesSnapshot, itemsSnapshot) {
+            value = withContext(Dispatchers.Default) {
+                buildTripAiItinerary(daysSnapshot, citiesSnapshot, itemsSnapshot)
+            }
+        }
+        TripAiOptimizerDialog(
+            tripTitle = title.text.ifBlank { trip.title },
+            itinerary = itinerary,
+            onApplyOrder = { names ->
+                val reordered = reorderDraftStopsByAiNames(draftItems.toList(), names)
+                if (reordered != draftItems.toList()) {
+                    draftItems.clear()
+                    draftItems.addAll(reordered)
+                    draftDirty = true
+                }
+            },
+            onDismiss = { showingAiOptimizer = false }
+        )
+    }
+}
+
+/** Plain text is deliberately generated from the editor's current draft, never a stale database read. */
+private fun buildTripAiItinerary(
+    days: List<TripDayEntity>,
+    cities: List<TripDayCityEntity>,
+    items: List<TripItemEntity>
+): String = days.sortedBy { it.orderIndex }.mapIndexed { index, day ->
+    val cityText = cities.filter { it.tripDayID == day.id }.sortedBy { it.orderIndex }
+        .joinToString("、") { it.cityName }.ifBlank { "未安排城市" }
+    val stopText = items.filter { it.tripDayID == day.id && it.kindRaw == "stop" }.sortedBy { it.orderIndex }
+        .joinToString("；") { item -> item.placeName ?: item.address ?: item.cityName ?: "地点" }
+        .ifBlank { "尚未安排具体地点" }
+    "第${index + 1}天：$cityText。地点：$stopText"
+}.joinToString("\n")
+
+private data class TripAiSuggestion(val advice: String, val orderedPlaceNames: List<String>)
+
+private fun parseTripAiSuggestion(raw: String): TripAiSuggestion? = runCatching {
+    val value = org.json.JSONObject(raw.replace("```json", "").replace("```", "").trim())
+    val advice = value.optString("advice").trim()
+    val names = value.optJSONArray("orderedPlaceNames")?.let { array ->
+        buildList { for (index in 0 until array.length()) array.optString(index).trim().takeIf(String::isNotBlank)?.let(::add) }
+    }.orEmpty()
+    TripAiSuggestion(advice, names)
+}.getOrNull()
+
+/** Reorders only recognised stops within their current day; unknown/duplicate names stay stable. */
+private fun reorderDraftStopsByAiNames(items: List<TripItemEntity>, names: List<String>): List<TripItemEntity> {
+    val rank = names.withIndex().associate { it.value.trim() to it.index }
+    val replacements = buildMap {
+        items.groupBy { it.tripDayID }.values.forEach { dayItems ->
+        val stops = dayItems.filter { it.kindRaw == "stop" }.sortedBy { it.orderIndex }
+        val orderedStops = stops.sortedWith(compareBy<TripItemEntity> { rank[plannedItemTitle(it)] ?: Int.MAX_VALUE }.thenBy { it.orderIndex })
+            .mapIndexed { index, item -> item.copy(orderIndex = index) }
+            orderedStops.forEach { put(it.id, it) }
+        }
+    }
+    return items.map { replacements[it.id] ?: it }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TripAiOptimizerDialog(
+    tripTitle: String,
+    itinerary: String,
+    onApplyOrder: (List<String>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var consented by rememberSaveable { mutableStateOf(false) }
+    var request by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue("请检查行程节奏、城市之间的移动是否合理，并给出可执行的优化建议。"))
+    }
+    var suggestion by remember { mutableStateOf<TripAiSuggestion?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    Dialog(onDismissRequest = { if (!loading) onDismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Scaffold(topBar = {
+                TopAppBar(
+                    title = { Text("智能优化行程") },
+                    navigationIcon = { IconButton(enabled = !loading, onClick = onDismiss) { Icon(Icons.Default.Close, "关闭") } }
+                )
+            }) { padding ->
+                Column(Modifier.fillMaxSize().padding(padding).padding(20.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Text("AI 会根据当前草稿给出建议，不会自动修改行程。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (!consented) {
+                        Text("继续后会将行程标题、每天的城市和地点发送至你在设置中选择的 AI 服务。请勿在地点名称或备注中包含敏感信息。", style = MaterialTheme.typography.bodySmall)
+                        Button(onClick = { consented = true }, Modifier.fillMaxWidth()) { Text("我已知晓，继续") }
+                    } else {
+                        OutlinedTextField(request, { request = it }, label = { Text("想怎样优化？") }, modifier = Modifier.fillMaxWidth())
+                        Button(
+                            enabled = !loading && request.text.isNotBlank(),
+                            onClick = {
+                                loading = true; error = null
+                                scope.launch {
+                                    val prompt = """行程：$tripTitle
+                                        |$itinerary
+                                        |用户需求：${request.text.trim()}""".trimMargin()
+                                    suggestion = OpenAIService.shared.getTripPlanningAdvice(prompt)?.let(::parseTripAiSuggestion)
+                                    if (suggestion == null) error = "暂时无法生成可应用的建议，请检查 AI 设置后重试。"
+                                    loading = false
+                                }
+                            }, modifier = Modifier.fillMaxWidth()
+                        ) { if (loading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Text("生成建议") }
+                        suggestion?.let { result ->
+                            Text(result.advice, style = MaterialTheme.typography.bodyLarge)
+                            if (result.orderedPlaceNames.isNotEmpty()) {
+                                Text("建议顺序：${result.orderedPlaceNames.joinToString(" → ")}", style = MaterialTheme.typography.bodySmall)
+                                Button(onClick = {
+                                    onApplyOrder(result.orderedPlaceNames)
+                                    onDismiss()
+                                }, Modifier.fillMaxWidth()) { Text("应用地点顺序") }
+                            }
+                        }
+                        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    }
+                }
+            }
         }
     }
 }
@@ -3660,6 +3851,9 @@ private fun TripMap(
     transportRecords: List<TransportRecordEntity>,
     selectedItem: TripItemEntity?,
     bottomPaddingPx: Int,
+    playbackRequest: Int = 0,
+    onPlaybackStateChange: (Boolean) -> Unit = {},
+    onRoutePrepared: (List<GeoPoint>) -> Unit = {},
     homeCity: HomeCityEntity? = null,
     routePreferenceVersion: Int = 0,
     onOpenFootprint: (String) -> Unit,
@@ -3731,6 +3925,35 @@ private fun TripMap(
                 context, cities, items, footprints, activityTypes, transportRecords, plannedStops,
                 plannedNavigationRoutes, selectedItem, isDark, photoBitmaps, routeColor
             )
+        }
+    }
+    LaunchedEffect(display?.playbackCoordinates) {
+        onRoutePrepared(display?.playbackCoordinates.orEmpty().map { GeoPoint(it.latitude, it.longitude) })
+    }
+    // The map SDK owns the animated marker; Compose only starts a new playback
+    // session. Route preparation remains in buildTripMapDisplay off main.
+    LaunchedEffect(playbackRequest, display) {
+        if (playbackRequest == 0 || playbackRequest == holder.lastPlaybackRequest) return@LaunchedEffect
+        val map = mapView.value?.map ?: return@LaunchedEffect
+        val route = display?.playbackCoordinates.orEmpty()
+        if (route.size < 2) return@LaunchedEffect
+        holder.lastPlaybackRequest = playbackRequest
+        onPlaybackStateChange(true)
+        val marker = map.addMarker(
+            MarkerOptions().position(route.first()).anchor(0.5f, 0.5f)
+                .icon(BitmapDescriptorFactory.defaultMarker(BitmapDescriptorFactory.HUE_AZURE))
+                .zIndex(300f)
+        )
+        val step = maxOf(1, route.size / AppConfig.ROUTE_PLAYBACK_MAX_FRAMES)
+        try {
+            route.indices.step(step).forEach { index ->
+                marker.position = route[index]
+                map.animateCamera(CameraUpdateFactory.newLatLng(route[index]))
+                kotlinx.coroutines.delay(AppConfig.ROUTE_PLAYBACK_FRAME_INTERVAL_MS)
+            }
+        } finally {
+            marker.remove()
+            onPlaybackStateChange(false)
         }
     }
     DisposableEffect(Unit) { onDispose { mapView.value?.onPause(); mapView.value?.onDestroy() } }
@@ -3822,6 +4045,8 @@ private class TripMapDisplay(
     val footprintMarkers: List<PreparedFootprintMarker>,
     val selectedCoordinate: LatLng?,
     val selectedRoute: List<LatLng>,
+    /** Ordered route points only; unlike allCoordinates this excludes marker-only cities. */
+    val playbackCoordinates: List<LatLng>,
     val allCoordinates: List<LatLng>,
     val cameraBaseKey: String
 )
@@ -3954,6 +4179,11 @@ private fun buildTripMapDisplay(
         }
         plannedNavigationRoutes.values.forEach { addAll(it) }
     }
+    val playbackCoordinates = when {
+        transportRoutes.isNotEmpty() -> transportRoutes.flatten().flatten()
+        plannedPolylines.isNotEmpty() -> plannedPolylines.flatMap { it.points }
+        else -> plannedCoordinates
+    }
     val cameraBaseKey = selectedItem?.id ?: allCoordinates.joinToString("|") { "${it.latitude},${it.longitude}" }
     return TripMapDisplay(
         overlayKey = overlayKey,
@@ -3965,6 +4195,7 @@ private fun buildTripMapDisplay(
         footprintMarkers = preparedFootprintMarkers,
         selectedCoordinate = selectedCoordinate,
         selectedRoute = selectedRoute,
+        playbackCoordinates = playbackCoordinates,
         allCoordinates = allCoordinates,
         cameraBaseKey = cameraBaseKey
     )
@@ -4028,6 +4259,7 @@ private class TripMapHolder {
     var overlayKey: String? = null
     var cameraBaseKey: String? = null
     var cameraBottom: Int = Int.MIN_VALUE
+    var lastPlaybackRequest: Int = 0
 }
 
 @Composable
@@ -4071,19 +4303,17 @@ private fun PlanTripDialog(
     var startDay by remember { mutableStateOf(startOfLocalDay(Date())) }
     var endDay by remember { mutableStateOf(startDay) }
     var hasPlannedDates by remember { mutableStateOf(false) }
-    val cityStays = remember { mutableStateListOf<PlanCityStayDraft>() }
+    // Each calendar day owns its own city set.  A city is never implicitly
+    // spread across the full trip merely because it was added first.
+    val citiesByDay = remember { mutableStateMapOf<Long, List<SelectedHomeCity>>() }
     var showingCitySearch by remember { mutableStateOf(false) }
-    var dateTarget by remember { mutableStateOf<PlanDateTarget?>(null) }
+    var citySearchDay by remember { mutableStateOf<Long?>(null) }
+    var dateTarget by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var saveError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val days = remember(startDay, endDay) { tripDayTimes(startDay, maxOf(startDay, endDay)) }
-    val title = remember(cityStays.toList(), days.size) {
-        val orderedCities = cityStays.withIndex()
-            .sortedWith(compareBy<IndexedValue<PlanCityStayDraft>> { it.value.arrivalDay }.thenBy { it.index })
-            .map { it.value.city.cityName }
-        automaticTripTitle(orderedCities, days.size)
-    }
+    val title = automaticTripTitle(days.flatMap { citiesByDay[it].orEmpty() }.map { it.cityName }, days.size)
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -4094,7 +4324,7 @@ private fun PlanTripDialog(
                         navigationIcon = { IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "取消") } },
                         actions = {
                             TextButton(
-                                enabled = cityStays.isNotEmpty() && !saving,
+                                enabled = citiesByDay.values.any { it.isNotEmpty() } && !saving,
                                 onClick = {
                                     saving = true
                                     scope.launch {
@@ -4112,16 +4342,14 @@ private fun PlanTripDialog(
                                             TripDayEntity(tripID = trip.id, day = Date(dayTime), orderIndex = index)
                                         }
                                         val cityEntities = dayEntities.flatMap { day ->
-                                            cityStays.filter { stay -> day.day.time in startOfLocalDay(stay.arrivalDay).time..startOfLocalDay(stay.departureDay).time }
-                                                .distinctBy { it.city.key }
-                                                .mapIndexed { index, stay ->
+                                            citiesByDay[day.day.time].orEmpty().mapIndexed { index, city ->
                                                     TripDayCityEntity(
                                                         tripDayID = day.id,
-                                                        countryCode = stay.city.countryCode,
-                                                        countryName = stay.city.countryName,
-                                                        cityName = stay.city.cityName,
-                                                        latitude = stay.city.latitude,
-                                                        longitude = stay.city.longitude,
+                                                        countryCode = city.countryCode,
+                                                        countryName = city.countryName,
+                                                        cityName = city.cityName,
+                                                        latitude = city.latitude,
+                                                        longitude = city.longitude,
                                                         orderIndex = index,
                                                         isUserEdited = true
                                                     )
@@ -4147,17 +4375,10 @@ private fun PlanTripDialog(
                     Text("什么时候", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text("设置日期", Modifier.weight(1f))
-                        Switch(checked = hasPlannedDates, onCheckedChange = { enabled ->
-                            hasPlannedDates = enabled
-                            if (!enabled) {
-                                cityStays.indices.forEach { index ->
-                                    cityStays[index] = cityStays[index].copy(arrivalDay = startDay, departureDay = endDay)
-                                }
-                            }
-                        })
+                        Switch(checked = hasPlannedDates, onCheckedChange = { hasPlannedDates = it })
                     }
                     if (hasPlannedDates) {
-                        OutlinedButton(onClick = { dateTarget = PlanDateTarget.Start }, Modifier.fillMaxWidth()) {
+                        OutlinedButton(onClick = { dateTarget = true }, Modifier.fillMaxWidth()) {
                             Text("开始日期 ${formatShortDate(startDay)}")
                         }
                     }
@@ -4166,14 +4387,8 @@ private fun PlanTripDialog(
                         OutlinedButton(
                             onClick = {
                                 if (days.size > 1) {
+                                    citiesByDay.remove(endDay.time)
                                     endDay = addLocalDays(endDay, -1)
-                                    cityStays.indices.forEach { index ->
-                                        val arrival = minOf(cityStays[index].arrivalDay, endDay)
-                                        cityStays[index] = cityStays[index].copy(
-                                            arrivalDay = arrival,
-                                            departureDay = minOf(maxOf(cityStays[index].departureDay, arrival), endDay)
-                                        )
-                                    }
                                 }
                             },
                             enabled = days.size > 1
@@ -4182,11 +4397,6 @@ private fun PlanTripDialog(
                         OutlinedButton(
                             onClick = {
                                 endDay = addLocalDays(endDay, 1)
-                                if (!hasPlannedDates) {
-                                    cityStays.indices.forEach { index ->
-                                        cityStays[index] = cityStays[index].copy(arrivalDay = startDay, departureDay = endDay)
-                                    }
-                                }
                             },
                             enabled = days.size < AppConfig.TRIP_MAXIMUM_DURATION_DAYS
                         ) { Icon(Icons.Default.Add, "添加一天") }
@@ -4195,45 +4405,35 @@ private fun PlanTripDialog(
                         Text("结束日期 ${formatShortDate(endDay)}", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
 
-                    Text("去哪里", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    cityStays.forEach { stay ->
+                    Text("每天在哪", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    days.forEachIndexed { dayIndex, dayTime ->
                         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
                             Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Default.LocationCity, null, tint = DfkAccent)
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(stay.city.cityName, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                                    IconButton(onClick = { cityStays.removeAll { it.id == stay.id } }) {
-                                        Icon(Icons.Default.DeleteOutline, "移除城市", tint = MaterialTheme.colorScheme.error)
+                                Text(if (hasPlannedDates) "第${dayIndex + 1}天 · ${formatFullDate(Date(dayTime))}" else "第${dayIndex + 1}天", fontWeight = FontWeight.Bold)
+                                citiesByDay[dayTime].orEmpty().forEach { city ->
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Default.LocationCity, null, tint = DfkAccent)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(city.cityName, modifier = Modifier.weight(1f))
+                                        IconButton(onClick = { citiesByDay[dayTime] = citiesByDay[dayTime].orEmpty().filterNot { it.key == city.key } }) {
+                                            Icon(Icons.Default.DeleteOutline, "移除城市", tint = MaterialTheme.colorScheme.error)
+                                        }
                                     }
                                 }
-                                if (hasPlannedDates) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    TextButton(onClick = { dateTarget = PlanDateTarget.Arrival(stay.id) }, Modifier.weight(1f)) {
-                                        Text("到达 ${formatShortDate(stay.arrivalDay)}")
-                                    }
-                                    TextButton(onClick = { dateTarget = PlanDateTarget.Departure(stay.id) }, Modifier.weight(1f)) {
-                                        Text("离开 ${formatShortDate(stay.departureDay)}")
-                                    }
+                                if (citiesByDay[dayTime].isNullOrEmpty() && dayIndex > 0 && citiesByDay[days[dayIndex - 1]].orEmpty().isNotEmpty()) {
+                                    TextButton(onClick = { citiesByDay[dayTime] = citiesByDay[days[dayIndex - 1]].orEmpty() }) { Text("沿用前一天的城市") }
                                 }
+                                TextButton(onClick = { citySearchDay = dayTime; showingCitySearch = true }) { Text("添加城市") }
                             }
                         }
                     }
-                    OutlinedButton(onClick = { showingCitySearch = true }, Modifier.fillMaxWidth()) {
-                        Icon(Icons.Default.Add, null)
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (cityStays.isEmpty()) "添加目的地" else "继续添加城市")
-                    }
-                    if (hasPlannedDates) {
-                        Text("选择每座城市的停留日期，同一天可以安排多座城市。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+                    Text("每一天都可单独安排城市；同一天也可以安排多座城市。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
-                    if (cityStays.isNotEmpty()) {
+                    if (citiesByDay.values.any { it.isNotEmpty() }) {
                         Text("行程预览", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                         Text(title, style = MaterialTheme.typography.titleMedium)
                         days.forEachIndexed { dayIndex, dayTime ->
-                            val cityText = cityStays.filter { dayTime in startOfLocalDay(it.arrivalDay).time..startOfLocalDay(it.departureDay).time }
-                                .distinctBy { it.city.key }
-                                .joinToString(" · ") { it.city.cityName }
+                            val cityText = citiesByDay[dayTime].orEmpty().joinToString(" · ") { it.cityName }
                             Row(Modifier.fillMaxWidth()) {
                                 Text(if (hasPlannedDates) formatFullDate(Date(dayTime)) else "第${dayIndex + 1}天", modifier = Modifier.weight(1f))
                                 Text(cityText.ifBlank { "待安排" }, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -4245,48 +4445,27 @@ private fun PlanTripDialog(
         }
     }
 
-    dateTarget?.let { target ->
-        val initial = when (target) {
-            PlanDateTarget.Start -> startDay
-            is PlanDateTarget.Arrival -> cityStays.firstOrNull { it.id == target.id }?.arrivalDay ?: startDay
-            is PlanDateTarget.Departure -> cityStays.firstOrNull { it.id == target.id }?.departureDay ?: endDay
-        }
-        val pickerState = rememberDatePickerState(initialSelectedDateMillis = pickerMillisForLocalDate(initial))
+    if (dateTarget) {
+        val pickerState = rememberDatePickerState(initialSelectedDateMillis = pickerMillisForLocalDate(startDay))
         DatePickerDialog(
-            onDismissRequest = { dateTarget = null },
+            onDismissRequest = { dateTarget = false },
             confirmButton = {
                 TextButton(onClick = {
                     pickerState.selectedDateMillis?.let { selectedMillis ->
                         val selected = localDateFromPickerMillis(selectedMillis)
-                        when (target) {
-                            PlanDateTarget.Start -> {
-                                val offset = localDayDifference(startDay, selected)
-                                startDay = selected
-                                endDay = addLocalDays(endDay, offset)
-                                cityStays.indices.forEach { index ->
-                                    cityStays[index] = cityStays[index].copy(
-                                        arrivalDay = addLocalDays(cityStays[index].arrivalDay, offset),
-                                        departureDay = addLocalDays(cityStays[index].departureDay, offset)
-                                    )
-                                }
-                            }
-                            is PlanDateTarget.Arrival -> {
-                                val index = cityStays.indexOfFirst { it.id == target.id }
-                                if (index >= 0) {
-                                    val arrival = minOf(maxOf(selected, startDay), endDay)
-                                    cityStays[index] = cityStays[index].copy(arrivalDay = arrival, departureDay = maxOf(cityStays[index].departureDay, arrival))
-                                }
-                            }
-                            is PlanDateTarget.Departure -> {
-                                val index = cityStays.indexOfFirst { it.id == target.id }
-                                if (index >= 0) cityStays[index] = cityStays[index].copy(departureDay = minOf(maxOf(selected, cityStays[index].arrivalDay), endDay))
-                            }
+                        val offset = localDayDifference(startDay, selected)
+                        if (offset != 0) {
+                            val shifted = citiesByDay.mapKeys { (day, _) -> addLocalDays(Date(day), offset).time }
+                            citiesByDay.clear()
+                            citiesByDay.putAll(shifted)
+                            startDay = selected
+                            endDay = addLocalDays(endDay, offset)
                         }
                     }
-                    dateTarget = null
+                    dateTarget = false
                 }) { Text("确定") }
             },
-            dismissButton = { TextButton(onClick = { dateTarget = null }) { Text("取消") } }
+            dismissButton = { TextButton(onClick = { dateTarget = false }) { Text("取消") } }
         ) { DatePicker(pickerState) }
     }
 
@@ -4294,8 +4473,12 @@ private fun PlanTripDialog(
         CitySearchDialog(
             onDismiss = { showingCitySearch = false },
             onSelect = { city ->
-                cityStays += PlanCityStayDraft(city = city, arrivalDay = startDay, departureDay = endDay)
+                citySearchDay?.let { day ->
+                    val cities = citiesByDay[day].orEmpty()
+                    if (cities.none { it.key == city.key }) citiesByDay[day] = cities + city
+                }
                 showingCitySearch = false
+                citySearchDay = null
             }
         )
     }
@@ -4308,19 +4491,6 @@ private fun PlanTripDialog(
             confirmButton = { TextButton(onClick = { saveError = null }) { Text("知道了") } }
         )
     }
-}
-
-private data class PlanCityStayDraft(
-    val id: String = UUID.randomUUID().toString(),
-    val city: SelectedHomeCity,
-    val arrivalDay: Date,
-    val departureDay: Date
-)
-
-private sealed class PlanDateTarget {
-    object Start : PlanDateTarget()
-    data class Arrival(val id: String) : PlanDateTarget()
-    data class Departure(val id: String) : PlanDateTarget()
 }
 
 private fun localDayDifference(from: Date, to: Date): Int {
@@ -4337,6 +4507,12 @@ private fun localDayDifference(from: Date, to: Date): Int {
             count
         }
     }
+}
+
+/** Date targets used by the existing full plan editor. Creation uses per-day cities above. */
+private sealed class PlanDateTarget {
+    object Start : PlanDateTarget()
+    object End : PlanDateTarget()
 }
 
 private fun addLocalDays(date: Date, days: Int): Date = Calendar.getInstance().apply {

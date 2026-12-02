@@ -14,8 +14,36 @@ data class ConfiguredTripCity(
     val searchAliases: List<String>
 )
 
+/** A user-facing retention choice for historical raw trajectory files. */
+data class RawDeletionPeriod(
+    val label: String,
+    val days: Int? = null,
+    val months: Int? = null
+) {
+    fun cutoffMillis(nowMillis: Long = System.currentTimeMillis()): Long {
+        val calendar = java.util.Calendar.getInstance().apply {
+            timeInMillis = nowMillis
+            set(java.util.Calendar.HOUR_OF_DAY, 0)
+            set(java.util.Calendar.MINUTE, 0)
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        months?.takeIf { it > 0 }?.let { calendar.add(java.util.Calendar.MONTH, -it) }
+            ?: days?.takeIf { it > 0 }?.let { calendar.add(java.util.Calendar.DAY_OF_YEAR, -it) }
+        return calendar.timeInMillis
+    }
+}
+
 /** 对应 iOS 的 Config.plist + AppConfig.swift 所有算法阈值与服务配置集中在此处 */
 object AppConfig {
+    /** Keep this in one place with iOS `RAW_DELETION_PERIODS`. */
+    val RAW_DELETION_PERIODS = listOf(
+        RawDeletionPeriod(label = "一周前", days = 7),
+        RawDeletionPeriod(label = "一个月前", months = 1),
+        RawDeletionPeriod(label = "三个月前", months = 3),
+        RawDeletionPeriod(label = "半年前", months = 6),
+        RawDeletionPeriod(label = "一年前", months = 12)
+    )
     const val TRIP_SCAN_BATCH_DAYS = 14
     const val TRIP_SCAN_INTERVAL_HOURS = 24L
     const val TRIP_MAXIMUM_DURATION_DAYS = 31
@@ -154,6 +182,25 @@ object AppConfig {
 
     /** 物理不可能的最大速度阈值（m/s）：600 m/s ≈ 2160 km/h */
     const val PHYSICAL_MAX_SPEED_THRESHOLD = 600.0
+    /** Live speed display smoothing; never used by footprint inference. */
+    const val DISPLAY_SPEED_MAX_ACCELERATION_MPS2 = 12.0
+    /** Shared route-playback rendering controls for the timeline and trips. */
+    const val ROUTE_PLAYBACK_MAX_FRAMES = 180
+    const val ROUTE_PLAYBACK_FRAME_INTERVAL_MS = 33L
+    /** Route-video encoder defaults, shared by timeline and trip exports. */
+    const val ROUTE_VIDEO_FRAME_RATE = 15
+    const val ROUTE_VIDEO_DURATION_SECONDS = 6
+    const val ROUTE_VIDEO_WIDTH = 720
+    const val ROUTE_VIDEO_HEIGHT = 1_280
+    const val ROUTE_VIDEO_BIT_RATE = 4_000_000
+    /** iOS ROUTE_VIDEO_EXPORT_OVERVIEW_PADDING_RATIO, expressed as route-span multiplier. */
+    const val ROUTE_VIDEO_OVERVIEW_SPAN_MULTIPLIER = 1.28
+    /** iOS ROUTE_VIDEO_EXPORT_REGION_PADDING_RATIO, expressed as route-span multiplier. */
+    const val ROUTE_VIDEO_FOLLOW_SPAN_MULTIPLIER = 2.0
+    const val ROUTE_VIDEO_OVERVIEW_MINIMUM_SPAN = 0.008
+    const val ROUTE_VIDEO_FOLLOW_MINIMUM_SPAN = 0.006
+    /** Matches iOS DASHBOARD_RESUME_SECONDS: resume following after a map pan. */
+    const val DASHBOARD_FOLLOW_RESUME_MS = 10_000L
 
     // ── iOS Config.plist parity (auto-ported; keep values identical to iOS) ──
     const val ACTIVITY_EXTENSION_ACCURACY_THRESHOLD = 100.0

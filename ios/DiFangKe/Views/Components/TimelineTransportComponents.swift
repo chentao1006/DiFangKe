@@ -958,6 +958,23 @@ extension Binding where Value == MapCameraPosition {
     }
 }
 
+struct TransportEndpointIcon: View {
+    let isStart: Bool
+
+    var body: some View {
+        Circle()
+            .fill(isStart ? Color.green : Color.blue)
+            .frame(width: 22, height: 22)
+            .overlay(Circle().stroke(Color(uiColor: .systemBackground), lineWidth: 2))
+            .overlay {
+                Image(systemName: isStart ? "play.fill" : "stop.fill")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+            .shadow(color: .black.opacity(0.14), radius: 2, y: 1)
+    }
+}
+
 enum RouteMapNativeGestureKind: Hashable {
     case pan
     case zoom
@@ -1857,21 +1874,6 @@ struct TransportModalView: View {
         .accessibilityHidden(true)
     }
 
-    private func routeEndpointIcon(color: Color, systemImage: String) -> some View {
-        Circle()
-            .fill(color)
-            .frame(width: 22, height: 22)
-            .overlay(Circle().stroke(Color(uiColor: .systemBackground), lineWidth: 2))
-            .overlay {
-                Image(systemName: systemImage)
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(.white)
-            }
-            .shadow(color: .black.opacity(0.14), radius: 2, y: 1)
-            .mapAnnotationLayer(MapAnnotationLayer.routeEndpoint)
-            .accessibilityHidden(true)
-    }
-
     @ViewBuilder
     private var routeAnimationControls: some View {
         if routeAnimation.frames.count >= 2 {
@@ -1961,14 +1963,18 @@ struct TransportModalView: View {
                             // Start Marker (Physical Look & Title)
                             if let start = validStartPoint {
                                 Annotation("", coordinate: start) {
-                                    routeEndpointIcon(color: .green, systemImage: "play.fill")
+                                    TransportEndpointIcon(isStart: true)
+                                        .mapAnnotationLayer(MapAnnotationLayer.routeEndpoint)
+                                        .accessibilityHidden(true)
                                 }
                             }
                             
                             // End Marker (Physical Look & Title)
                             if let end = validEndPoint {
                                 Annotation("", coordinate: end) {
-                                    routeEndpointIcon(color: .blue, systemImage: "stop.fill")
+                                    TransportEndpointIcon(isStart: false)
+                                        .mapAnnotationLayer(MapAnnotationLayer.routeEndpoint)
+                                        .accessibilityHidden(true)
                                 }
                             }
                             

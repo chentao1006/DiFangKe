@@ -16,6 +16,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.ct106.difangke.ui.components.*
+import com.ct106.difangke.AppConfig
+import com.ct106.difangke.RawDeletionPeriod
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -32,6 +34,7 @@ fun DataManagerScreen(
     
     var showDeleteAlert by remember { mutableStateOf(false) }
     var showRebuildAlert by remember { mutableStateOf(false) }
+    var rawDeletionPeriod by remember { mutableStateOf<RawDeletionPeriod?>(null) }
 
     // 文件选择器
     val importLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
@@ -101,6 +104,11 @@ fun DataManagerScreen(
                     title = "导出全部原始轨迹",
                     icon = Icons.Default.FileUpload,
                     onClick = { rawLogsExportLauncher.launch("difangke-raw-locations-${java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US).format(java.util.Date())}.csv") }
+                )
+                SettingsNavigationItem(
+                    title = "清理历史原始轨迹",
+                    icon = Icons.Default.DeleteOutline,
+                    onClick = { rawDeletionPeriod = AppConfig.RAW_DELETION_PERIODS.firstOrNull() }
                 )
 
                 SettingsHeader("回收站")
@@ -196,6 +204,35 @@ fun DataManagerScreen(
                 }) { Text("开始重建") }
             },
             dismissButton = { TextButton(onClick = { showRebuildAlert = false }) { Text("取消") } }
+        )
+    }
+
+    rawDeletionPeriod?.let { selected ->
+        AlertDialog(
+            onDismissRequest = { rawDeletionPeriod = null },
+            title = { Text("清理历史原始轨迹") },
+            text = {
+                Column {
+                    Text("只会删除原始定位文件，不会删除已经生成的足迹和行程。")
+                    Spacer(Modifier.height(12.dp))
+                    AppConfig.RAW_DELETION_PERIODS.forEach { period ->
+                        ListItem(
+                            modifier = Modifier.clickable { rawDeletionPeriod = period },
+                            headlineContent = { Text(period.label) },
+                            trailingContent = {
+                                RadioButton(selected = period == selected, onClick = { rawDeletionPeriod = period })
+                            }
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    viewModel.deleteHistoricalRawLogs(selected)
+                    rawDeletionPeriod = null
+                }, colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) { Text("删除") }
+            },
+            dismissButton = { TextButton(onClick = { rawDeletionPeriod = null }) { Text("取消") } }
         )
     }
 }

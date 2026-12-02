@@ -14,6 +14,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Map
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material3.*
@@ -37,6 +38,8 @@ import com.ct106.difangke.service.LocationTrackingService
 import com.ct106.difangke.ui.components.FootprintCardView
 import com.ct106.difangke.ui.components.FootprintMapMarker
 import com.ct106.difangke.ui.components.buildFootprintMapMarkers
+import com.ct106.difangke.ui.share.GeoPoint
+import com.ct106.difangke.ui.share.RouteVideoExportSheet
 import com.ct106.difangke.viewmodel.MainViewModel
 import com.tencent.tencentmap.mapsdk.maps.model.LatLng
 import kotlinx.coroutines.Dispatchers
@@ -66,6 +69,7 @@ internal fun TimelineMapPane(
     bottomPaddingPx: Int,
     suspendCameraUpdates: Boolean,
     onUserPan: () -> Unit,
+    onPlaybackLauncherChanged: ((() -> Unit)?) -> Unit,
     onSelect: (TimelineSelection) -> Unit
 ) {
     val context = LocalContext.current
@@ -76,9 +80,23 @@ internal fun TimelineMapPane(
     val dailyPoints by remember(mapDates) { viewModel.getDailyTrajectoryForDates(mapDates) }.collectAsState(initial = null)
     val trackingState by viewModel.trackingState.collectAsState()
     var followUserRequest by remember { mutableIntStateOf(0) }
+    var routePlaybackRequest by remember { mutableIntStateOf(0) }
+    var routePlaybackCancelRequest by remember { mutableIntStateOf(0) }
+    var isRoutePlaybackRunning by remember { mutableStateOf(false) }
+    var routeForVideo by remember { mutableStateOf(emptyList<GeoPoint>()) }
+    var showingRouteVideoExport by remember { mutableStateOf(false) }
     var isFollowingUser by remember { mutableStateOf(false) }
     var groupedMarker by remember { mutableStateOf<FootprintMapMarker?>(null) }
     val isDark = isSystemInDarkTheme()
+
+    // The play entry belongs to the timeline's date header (as on iOS), not
+    // the map chrome. The map only owns the actual playback request.
+    val canStartPlayback = selection == null && !dailyPoints.isNullOrBlank() && !isRoutePlaybackRunning
+    LaunchedEffect(canStartPlayback) {
+        onPlaybackLauncherChanged(
+            if (canStartPlayback) ({ routePlaybackRequest += 1 }) else null
+        )
+    }
 
     val userLocation = when (val state = trackingState) {
         is LocationTrackingService.TrackingState.Tracking ->
@@ -171,7 +189,11 @@ internal fun TimelineMapPane(
             userLocation = userLocation,
             isFollowingUser = isFollowingUser,
             followUserRequest = followUserRequest,
+            playbackRequest = routePlaybackRequest,
+            playbackCancelRequest = routePlaybackCancelRequest,
             photoBitmaps = photoBitmaps,
+            onPlaybackStateChange = { isRoutePlaybackRunning = it },
+            onRoutePrepared = { routeForVideo = it },
             onUserPan = {
                 isFollowingUser = false
                 onUserPan()
@@ -220,6 +242,35 @@ internal fun TimelineMapPane(
             }
         }
 
+        // iOS only exposes video export as part of the active playback
+        // controls. Keeping it beside the running route also prevents map
+        // controls from becoming a miscellaneous toolbar.
+        if (isRoutePlaybackRunning && routeForVideo.size > 1) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = with(androidx.compose.ui.platform.LocalDensity.current) { bottomPaddingPx.toDp() } + 16.dp),
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surface,
+                shadowElevation = 6.dp
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = { if (routeForVideo.size > 1) showingRouteVideoExport = true },
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Icon(Icons.Default.Movie, contentDescription = "导出当天路线视频", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                    }
+                    IconButton(
+                        onClick = { routePlaybackCancelRequest += 1 },
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = "停止路线播放", tint = MaterialTheme.colorScheme.onSurface)
+                    }
+                }
+            }
+        }
+
         val isToday = normalizeTimelineDate(selectedDate).time == normalizeTimelineDate(Date()).time
         if (!isToday && selection == null && overlays.markers.isEmpty() && dailyPoints.isNullOrBlank()) {
             Column(
@@ -250,6 +301,9 @@ internal fun TimelineMapPane(
                 onSelect(TimelineSelection.Footprint(fp.footprintID))
             }
         )
+    }
+    if (showingRouteVideoExport) {
+        RouteVideoExportSheet(routeForVideo, timelineDateTitle(selectedDate)) { showingRouteVideoExport = false }
     }
 }
 

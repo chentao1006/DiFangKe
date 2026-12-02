@@ -25,6 +25,7 @@ import com.ct106.difangke.service.tracking.DailyStats
 import com.ct106.difangke.service.tracking.DepartureDetector
 import com.ct106.difangke.service.tracking.GeoMath
 import com.ct106.difangke.service.tracking.GeocodeThrottle
+import com.ct106.difangke.service.tracking.GroundSpeedMeter
 import com.ct106.difangke.service.tracking.LiveFootprintRules
 import com.ct106.difangke.service.tracking.LiveFootprintStore
 import com.ct106.difangke.service.tracking.LiveIngestFilter
@@ -223,6 +224,8 @@ class LocationTrackingService : Service() {
         private var lastProcessedMs = Long.MIN_VALUE
         private var lastLocation: TrackingFix? = null
         private var lastFreshUpdateMs: Long? = null
+        /** Presentation-only speed; inference continues to use raw fixes. */
+        private val groundSpeedMeter = GroundSpeedMeter()
         private var potentialStop: TrackingFix? = null
         private var stayAddress: String? = null
         private var currentAddress: String? = null
@@ -609,6 +612,7 @@ class LocationTrackingService : Service() {
 
                 val previousLocation = lastLocation
                 if (previousLocation == null || fix.timeMs >= previousLocation.timeMs) lastLocation = fix
+                if (isFresh) groundSpeedMeter.accept(fix, previousLocation)
                 if (isFresh) lastFreshUpdateMs = now
                 if (isFresh) completeNextPlannedStopIfArrived(fix)
 
@@ -1252,13 +1256,13 @@ class LocationTrackingService : Service() {
                                 lat = stop.latitude,
                                 lon = stop.longitude,
                                 address = placeName,
-                                speed = maxOf(0.0, last?.speed ?: 0.0)
+                                speed = groundSpeedMeter.speed
                         )
                 } else {
                         TrackingState.Tracking(
                                 lat = last?.latitude,
                                 lon = last?.longitude,
-                                speed = maxOf(0.0, last?.speed ?: 0.0),
+                                speed = groundSpeedMeter.speed,
                                 isMoving = isMoving,
                                 movingSince = movingSince?.let { Date(it) }
                         )
