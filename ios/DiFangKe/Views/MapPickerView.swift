@@ -13,6 +13,8 @@ struct MapPickerView: View {
     var radiusTrigger: UUID = UUID()
     var snapRegionMeters: CLLocationDistance = 600
     var initialRegionMeters: CLLocationDistance? = nil
+    var onCenterSelected: ((CLLocationCoordinate2D) -> Void)? = nil
+    var onMovementBegan: (() -> Void)? = nil
 
     var body: some View {
         GeometryReader { proxy in
@@ -27,7 +29,9 @@ struct MapPickerView: View {
                 userCoord: userCoord,
                 radiusTrigger: radiusTrigger,
                 snapRegionMeters: snapRegionMeters,
-                initialRegionMeters: initialRegionMeters
+                initialRegionMeters: initialRegionMeters,
+                onCenterSelected: onCenterSelected,
+                onMovementBegan: onMovementBegan
             )
             .frame(minWidth: 1, minHeight: 1)
         }
@@ -46,6 +50,8 @@ struct _MapPickerView: UIViewRepresentable {
     var radiusTrigger: UUID = UUID()
     var snapRegionMeters: CLLocationDistance = 600
     var initialRegionMeters: CLLocationDistance? = nil
+    var onCenterSelected: ((CLLocationCoordinate2D) -> Void)? = nil
+    var onMovementBegan: (() -> Void)? = nil
 
     func makeUIView(context: Context) -> MKMapView {
         let map = SafeMKMapView(frame: .zero)
@@ -83,7 +89,7 @@ struct _MapPickerView: UIViewRepresentable {
         }
         
         // Pre-fetch address if we don't have one
-        if address.isEmpty || address == "正在解析位置..." {
+        if onCenterSelected == nil && (address.isEmpty || address == "正在解析位置...") {
             context.coordinator.updateAddress(for: center)
         }
         
@@ -91,6 +97,9 @@ struct _MapPickerView: UIViewRepresentable {
     }
 
     func updateUIView(_ mapView: MKMapView, context: Context) {
+        context.coordinator.onCenterSelected = onCenterSelected
+        context.coordinator.onMovementBegan = onMovementBegan
+        guard onCenterSelected == nil else { return }
         guard let safeMap = mapView as? SafeMKMapView else { return }
         
         // Capture properties needed for update
@@ -146,7 +155,7 @@ struct _MapPickerView: UIViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(selectedCoord: $selectedCoord, radius: $radius, address: $address, inferredPlaceName: inferredPlaceName, radiusTrigger: radiusTrigger)
+        Coordinator(selectedCoord: $selectedCoord, radius: $radius, address: $address, inferredPlaceName: inferredPlaceName, radiusTrigger: radiusTrigger, onCenterSelected: onCenterSelected, onMovementBegan: onMovementBegan)
     }
 
     class Coordinator: NSObject, MKMapViewDelegate {
@@ -154,6 +163,8 @@ struct _MapPickerView: UIViewRepresentable {
         @Binding var radius: Float
         @Binding var address: String
         var inferredPlaceName: Binding<String?>?
+        var onCenterSelected: ((CLLocationCoordinate2D) -> Void)?
+        var onMovementBegan: (() -> Void)?
         var lastTrigger: UUID?
         var lastRadiusTrigger: UUID
         var isUpdatingFromSlider = false
@@ -162,21 +173,46 @@ struct _MapPickerView: UIViewRepresentable {
         private let geocoder = CLGeocoder()
         private var lastSpan: MKCoordinateSpan?
         private var geocodeRequestID = UUID()
+        private var hasDeliveredInitialCenter = false
+        private var isUserMovingCenter = false
 
-        init(selectedCoord: Binding<CLLocationCoordinate2D?>, radius: Binding<Float>, address: Binding<String>, inferredPlaceName: Binding<String?>?, radiusTrigger: UUID) {
+        init(selectedCoord: Binding<CLLocationCoordinate2D?>, radius: Binding<Float>, address: Binding<String>, inferredPlaceName: Binding<String?>?, radiusTrigger: UUID, onCenterSelected: ((CLLocationCoordinate2D) -> Void)?, onMovementBegan: (() -> Void)?) {
             _selectedCoord = selectedCoord
             _radius = radius
             _address = address
             self.inferredPlaceName = inferredPlaceName
             self.lastRadiusTrigger = radiusTrigger
+            self.onCenterSelected = onCenterSelected
+            self.onMovementBegan = onMovementBegan
         }
 
         func mapView(_ mapView: MKMapView, regionWillChangeAnimated animated: Bool) {
             lastSpan = mapView.region.span
+            // MapKit also reports region changes during layout. Only gestures
+            // invalidate a settled selection; resizing must not restart lookup.
+            if onCenterSelected != nil, hasActiveGesture(in: mapView), !isUserMovingCenter {
+                isUserMovingCenter = true
+                guard let onMovementBegan else { return }
+                DispatchQueue.main.async { onMovementBegan() }
+            }
+        }
+
+        private func hasActiveGesture(in view: UIView) -> Bool {
+            if view.gestureRecognizers?.contains(where: { $0.state == .began || $0.state == .changed }) == true {
+                return true
+            }
+            return view.subviews.contains { hasActiveGesture(in: $0) }
         }
 
         func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
             let center = mapView.centerCoordinate
+            if let onCenterSelected {
+                guard !hasDeliveredInitialCenter || isUserMovingCenter else { return }
+                hasDeliveredInitialCenter = true
+                isUserMovingCenter = false
+                DispatchQueue.main.async { onCenterSelected(center) }
+                return
+            }
             let currentSpan = mapView.region.span
             
             // 1. Calculate geographical radius based on circle overlay size
@@ -319,6 +355,7 @@ actor OpenStreetMapGeocoder {
         let countryCode: String?
         let countryName: String?
         let cityName: String?
+        var pointOfInterestName: String? = nil
     }
 
     struct SearchResult: Sendable {
@@ -332,6 +369,7 @@ actor OpenStreetMapGeocoder {
     private var cache: [String: Result] = [:]
     private var searchCache: [String: [SearchResult]] = [:]
     private var internationalHierarchyCache: [String: Result] = [:]
+    private var pointsOfInterestCache: [String: [PlaceSearchResult]] = [:]
     private var nextRequestDate = Date.distantPast
 
     func lookup(coordinate: CLLocationCoordinate2D, language: String = "zh-CN") async -> Result? {
@@ -376,8 +414,12 @@ actor OpenStreetMapGeocoder {
                 return nil
             }
             let payload = try JSONDecoder().decode(NominatimReverseResponse.self, from: data)
-            guard let result = makeResult(from: payload.address) else {
+            guard var result = makeResult(from: payload.address) else {
                 return nil
+            }
+            if payload.category != "boundary", payload.category != "place",
+               let name = payload.name, !name.isEmpty {
+                result.pointOfInterestName = name
             }
             cache[key] = result
             return result
@@ -439,12 +481,14 @@ actor OpenStreetMapGeocoder {
         }
     }
 
-    func search(query: String) async -> [SearchResult] {
+    func search(query: String, countryCode: String = "", near coordinate: CLLocationCoordinate2D? = nil, radius: Double? = nil) async -> [SearchResult] {
         let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedQuery.isEmpty else { return [] }
-        if let cached = searchCache[normalizedQuery] { return cached }
+        let cacheKey = "\(countryCode.uppercased())|\(normalizedQuery)|\(coordinate?.latitude.description ?? "")|\(coordinate?.longitude.description ?? "")|\(radius?.description ?? "")"
+        if let cached = searchCache[cacheKey] { return cached }
 
         await waitForRequestSlot()
+        guard !Task.isCancelled else { return [] }
         var components = URLComponents(string: "https://nominatim.openstreetmap.org/search")!
         components.queryItems = [
             URLQueryItem(name: "format", value: "jsonv2"),
@@ -454,6 +498,12 @@ actor OpenStreetMapGeocoder {
             URLQueryItem(name: "accept-language", value: "zh-CN"),
             URLQueryItem(name: "email", value: Self.contactEmail)
         ]
+        if !countryCode.isEmpty {
+            components.queryItems?.append(URLQueryItem(name: "countrycodes", value: countryCode.lowercased()))
+        }
+        if let coordinate, let radius {
+            components.queryItems?.append(contentsOf: boundedQueryItems(near: coordinate, radius: radius))
+        }
         guard let url = components.url else { return [] }
 
         var request = URLRequest(url: url)
@@ -474,19 +524,101 @@ actor OpenStreetMapGeocoder {
                     ?? entry.displayName
                 return SearchResult(name: name, address: address, coordinate: coordinate)
             }
-            searchCache[normalizedQuery] = results
+            searchCache[cacheKey] = results
             return results
         } catch {
             return []
         }
     }
 
+    /// Shared bounded category search for city suggestions and unnamed map taps.
+    /// Nominatim returns a selection of matches, not a complete POI inventory.
+    func pointsOfInterest(near coordinate: CLLocationCoordinate2D, radius: Double) async throws -> [PlaceSearchResult] {
+        let config = AppConfig.shared
+        guard radius > 0, CLLocationCoordinate2DIsValid(coordinate) else { throw URLError(.badURL) }
+        let category = config.tripPopularOSMCategoryQuery
+        let cacheKey = "\(coordinate.latitude)|\(coordinate.longitude)|\(radius)|\(category)"
+        if let cached = pointsOfInterestCache[cacheKey] { return cached }
+        var components = URLComponents(string: "https://nominatim.openstreetmap.org/search")!
+        components.queryItems = [
+            URLQueryItem(name: "format", value: "jsonv2"),
+            URLQueryItem(name: "q", value: "\(category) \(coordinate.latitude),\(coordinate.longitude)"),
+            URLQueryItem(name: "limit", value: String(config.tripPopularPlacesLimit)),
+            URLQueryItem(name: "addressdetails", value: "1"),
+            URLQueryItem(name: "accept-language", value: "zh-CN"),
+            URLQueryItem(name: "email", value: Self.contactEmail)
+        ]
+        components.queryItems?.append(contentsOf: boundedQueryItems(near: coordinate, radius: radius))
+        guard let url = components.url else { throw URLError(.badURL) }
+        await waitForRequestSlot()
+        try Task.checkCancellation()
+        var request = URLRequest(url: url)
+        request.timeoutInterval = config.tripPOIRequestTimeout
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        guard response.statusCode == 200 else {
+            throw NSError(domain: "PlaceSearchHTTP", code: response.statusCode,
+                          userInfo: [NSLocalizedDescriptionKey: "地点服务返回 HTTP \(response.statusCode)，请稍后重试。"])
+        }
+        let payload = try JSONDecoder().decode([NominatimSearchResponse].self, from: data)
+        try Task.checkCancellation()
+        let origin = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+        var seen = Set<String>()
+        let results = payload.sorted { ($0.importance ?? 0) > ($1.importance ?? 0) }.compactMap { entry -> PlaceSearchResult? in
+            guard let name = entry.name, !name.isEmpty,
+                  let latitude = Double(entry.lat), let longitude = Double(entry.lon) else { return nil }
+            let point = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+            guard CLLocationCoordinate2DIsValid(point),
+                  origin.distance(from: CLLocation(latitude: latitude, longitude: longitude)) <= radius else { return nil }
+            let result = PlaceSearchResult(name: name, address: entry.displayName, coordinate: point)
+            return seen.insert(result.id).inserted ? result : nil
+        }
+        if !results.isEmpty { pointsOfInterestCache[cacheKey] = results }
+        return results
+    }
+
+    private func boundedQueryItems(near coordinate: CLLocationCoordinate2D, radius: Double) -> [URLQueryItem] {
+        let region = MKCoordinateRegion(center: coordinate, latitudinalMeters: radius * 2, longitudinalMeters: radius * 2)
+        let west = coordinate.longitude - region.span.longitudeDelta / 2
+        let east = coordinate.longitude + region.span.longitudeDelta / 2
+        let north = coordinate.latitude + region.span.latitudeDelta / 2
+        let south = coordinate.latitude - region.span.latitudeDelta / 2
+        return [
+            URLQueryItem(name: "viewbox", value: "\(west),\(north),\(east),\(south)"),
+            URLQueryItem(name: "bounded", value: "1")
+        ]
+    }
+
+    func nearbyPointOfInterest(at coordinate: CLLocationCoordinate2D) async throws -> PlaceSearchResult? {
+        let config = AppConfig.shared
+        let radius = config.tripMapPOIMatchRadiusMeters
+        var candidates = try await pointsOfInterest(near: coordinate, radius: radius)
+        try Task.checkCancellation()
+        if candidates.isEmpty {
+            // An unnamed map center still uses the closest available place.
+            // Reuse the city-suggestion extent instead of imposing the tight
+            // direct-match radius as a hard cutoff.
+            candidates = try await pointsOfInterest(
+                near: coordinate,
+                radius: max(radius, config.tripPopularPlacesRadiusKm * 1000)
+            )
+        }
+        try Task.checkCancellation()
+        let origin = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+        return candidates.min {
+            origin.distance(from: CLLocation(latitude: $0.coordinate.latitude, longitude: $0.coordinate.longitude))
+                < origin.distance(from: CLLocation(latitude: $1.coordinate.latitude, longitude: $1.coordinate.longitude))
+        }
+    }
+
     private func waitForRequestSlot() async {
-        let wait = nextRequestDate.timeIntervalSinceNow
+        let slot = max(nextRequestDate, Date())
+        nextRequestDate = slot.addingTimeInterval(1)
+        let wait = slot.timeIntervalSinceNow
         if wait > 0 {
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
         }
-        nextRequestDate = Date().addingTimeInterval(1)
     }
 
     private func makeResult(from address: [String: String]) -> Result? {
@@ -529,6 +661,8 @@ actor OpenStreetMapGeocoder {
 
 private struct NominatimReverseResponse: Decodable {
     let address: [String: String]
+    let name: String?
+    let category: String?
 }
 
 private struct BigDataCloudReverseResponse: Decodable {
@@ -581,9 +715,10 @@ private struct NominatimSearchResponse: Decodable {
     let name: String?
     let displayName: String
     let address: [String: String]
+    let importance: Double?
 
     enum CodingKeys: String, CodingKey {
-        case lat, lon, name, address
+        case lat, lon, name, address, importance
         case displayName = "display_name"
     }
 }

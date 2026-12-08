@@ -400,29 +400,21 @@ struct SuggestionsMenu<Label: View>: View {
     @ViewBuilder var label: () -> Label
     
     @State private var presentation: LocationSuggestionsPresentation?
-    @State private var suggestions: [LocationSuggestion] = []
-    @State private var hasLoaded = false
-    @State private var isLoading = false
 
     var body: some View {
-        Menu {
-            Button("搜索其他地点...") {
-                (presentation?.onSearchRequested ?? onSearchRequested)()
-            }
-
-            Section {
-                suggestionItems
-            }
-                // Menu content only exists while the native menu is open.
-                // Keep one immutable presentation and one request for the
-                // entire open interaction. Updating the menu from loading to
-                // results recreates this content, so an unguarded task would
-                // immediately clear and fetch the same list again.
-                .task {
-                    await loadSuggestionsIfNeeded()
-                }
+        Button {
+            // Capture the target and callbacks once per tap, just like the
+            // activity picker. Live timeline updates must not replace them.
+            presentation = makePresentation()
         } label: {
             label()
+        }
+        .buttonStyle(.plain)
+        .popover(item: $presentation) { snapshot in
+            LocationSuggestionsPopover(
+                locationManager: locationManager,
+                presentation: snapshot
+            )
         }
     }
 
@@ -446,50 +438,69 @@ struct SuggestionsMenu<Label: View>: View {
         )
     }
 
-    @MainActor
-    private func loadSuggestionsIfNeeded() async {
-        guard !hasLoaded, !isLoading else { return }
+}
 
-        let presentation: LocationSuggestionsPresentation
-        if let existingPresentation = self.presentation {
-            presentation = existingPresentation
-        } else {
-            let newPresentation = makePresentation()
-            self.presentation = newPresentation
-            presentation = newPresentation
-        }
+/// Own loading and scrolling inside the presented view, never in native Menu
+/// content whose lifecycle restarts when the underlying timeline refreshes.
+private struct LocationSuggestionsPopover: View {
+    @Environment(\.dismiss) private var dismiss
+    let locationManager: LocationManager
+    let presentation: LocationSuggestionsPresentation
 
-        isLoading = true
-        defer {
-            if self.presentation?.id == presentation.id {
-                isLoading = false
-            }
-        }
+    @State private var suggestions: [LocationSuggestion] = []
+    @State private var hasLoaded = false
 
-        guard let coordinate = presentation.coordinate else {
-            hasLoaded = true
-            return
-        }
-
-        let results = await locationManager.fetchNearbySuggestions(at: coordinate)
-        guard !Task.isCancelled, self.presentation?.id == presentation.id else { return }
-        suggestions = results
-        hasLoaded = true
-    }
-
-    @ViewBuilder
-    private var suggestionItems: some View {
-        if !hasLoaded {
-            Text("正在寻找附近地点...")
-        } else if suggestions.isEmpty {
-            Text("未发现附近建议")
-        } else {
-            ForEach(suggestions) { suggestion in
-                Button(suggestion.name) {
-                    presentation?.onSelect(suggestion)
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                selectionButton("搜索其他地点...") {
+                    dismiss()
+                    presentation.onSearchRequested()
+                }
+                Divider().padding(.vertical, 4)
+                if !hasLoaded {
+                    Text("正在寻找附近地点...")
+                        .foregroundStyle(.secondary)
+                } else if suggestions.isEmpty {
+                    Text("未发现附近建议")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(suggestions) { suggestion in
+                        selectionButton(suggestion.name) {
+                            dismiss()
+                            presentation.onSelect(suggestion)
+                        }
+                    }
                 }
             }
+            .padding(.vertical, 8)
         }
+        .frame(width: 300, height: 480)
+        .presentationCompactAdaptation(.popover)
+        .task(id: presentation.id) {
+            guard !hasLoaded else { return }
+            guard let coordinate = presentation.coordinate else {
+                hasLoaded = true
+                return
+            }
+            let results = await locationManager.fetchNearbySuggestions(at: coordinate)
+            guard !Task.isCancelled else { return }
+            suggestions = results
+            hasLoaded = true
+        }
+    }
+
+    private func selectionButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.body)
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -586,8 +597,11 @@ struct LocationSearchSheet: View {
                     ProgressView().padding().background(.regularMaterial).cornerRadius(10)
                 }
             }
-            .onAppear {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { isFocused = true }
+            .background {
+                LocationSearchAppearanceObserver {
+                    isFocused = true
+                }
+                .frame(width: 0, height: 0)
             }
         }
     }
@@ -641,5 +655,35 @@ struct LocationSearchSheet: View {
         let dist = l1.distance(from: l2)
         if dist < 1000 { return String(format: "%.0f米", dist) }
         else { return String(format: "%.1f公里", dist / 1000.0) }
+    }
+}
+
+/// SwiftUI onAppear runs before the sheet finishes presenting. Request focus
+/// after UIKit completes appearance, rather than racing the popover/sheet
+/// transition with a fixed delay. Updates never request focus again, so typing
+/// and input-method composition keep their existing responder and view identity.
+private struct LocationSearchAppearanceObserver: UIViewControllerRepresentable {
+    let onAppear: () -> Void
+
+    func makeUIViewController(context: Context) -> AppearanceController {
+        let controller = AppearanceController()
+        controller.onAppear = onAppear
+        return controller
+    }
+
+    func updateUIViewController(_ controller: AppearanceController, context: Context) {
+        controller.onAppear = onAppear
+    }
+
+    final class AppearanceController: UIViewController {
+        var onAppear: () -> Void = {}
+        private var didRequestFocus = false
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            guard !didRequestFocus else { return }
+            didRequestFocus = true
+            onAppear()
+        }
     }
 }

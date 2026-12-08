@@ -5040,12 +5040,22 @@ private struct PlannedTripDetailView: View {
     }
 
     private var showsPlannedLifecycleActions: Bool {
-        (trip.state == .planned && !trip.datesUserEdited) || trip.state == .active
+        (trip.state == .planned && (planModel.stopCount == 0 || !trip.datesUserEdited)) || trip.state == .active
     }
 
     @ViewBuilder
     private var plannedLifecycleActionBar: some View {
-        if trip.state == .planned && !trip.datesUserEdited {
+        if trip.state == .planned && planModel.stopCount == 0 {
+            Button { editorMode = .itinerary } label: {
+                Text("安排行程")
+                    .font(.headline)
+                    .padding(.horizontal, 28)
+            }
+            .dfkPrimaryActionButtonStyle()
+            .buttonBorderShape(.capsule)
+            .tint(Color.dfkAccent)
+            .disabled(!isPlanModelLoaded)
+        } else if trip.state == .planned && !trip.datesUserEdited {
             Button { prepareToStart() } label: {
                 Text("开始行程")
                     .font(.headline)
@@ -10496,7 +10506,7 @@ private struct TripTimelineItemFramePreferenceKey: PreferenceKey {
     }
 }
 
-private struct TripPlaceSelection {
+private struct TripPlaceSelection: Sendable {
     let name: String
     let address: String
     let latitude: Double
@@ -10511,36 +10521,48 @@ private struct TripPlaceSelection {
 private struct TripPlaceSearchView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var search = PlacePickerViewModel()
+    @State private var showingMapPicker = false
+    @State private var mapSelection: TripPlaceSelection?
     @State private var query = ""
     @State private var isSearchPresented = false
     @State private var resolvingID: String?
     @State private var resolutionError: String?
-    let preferredCityName: String?
+    let searchScope: PlaceSearchScope?
     let onSelect: (TripPlaceSelection) -> Void
 
     var body: some View {
         NavigationStack {
-            List(search.searchResults) { result in
-                Button { resolve(result) } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(result.name).foregroundStyle(.primary)
-                            if !result.address.isEmpty { Text(result.address).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
-                        }
-                        Spacer()
-                        if resolvingID == result.id { ProgressView() }
+            List {
+                Section {
+                    ForEach(search.searchResults) { result in
+                        placeRow(result)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
+                } header: {
+                    if search.isShowingPopularPlaces && !search.searchResults.isEmpty {
+                        Text("\(searchScope?.cityName ?? "") · 热门地点")
+                    }
                 }
-                .buttonStyle(.plain)
-                .disabled(resolvingID != nil)
             }
             .overlay {
-                if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    ContentUnavailableView("搜索地点", systemImage: "magnifyingglass", description: Text("输入名称，选择想去的地点。"))
-                } else if search.isSearching && search.searchResults.isEmpty {
-                    ProgressView("正在搜索…")
+                if search.isSearching && search.searchResults.isEmpty {
+                    ProgressView(search.isShowingPopularPlaces ? "正在加载热门地点…" : "正在搜索…")
+                } else if let error = search.searchError {
+                    ContentUnavailableView {
+                        Label("热门地点加载失败", systemImage: "wifi.exclamationmark")
+                    } description: {
+                        Text(error)
+                    } actions: {
+                        Button("重试") {
+                            search.search(query: query, userCoord: searchScope?.coordinate, scope: searchScope, suggestPopularPlaces: true)
+                        }
+                        .dfkPrimaryActionButtonStyle()
+                    }
+                } else if search.searchResults.isEmpty {
+                    ContentUnavailableView(
+                        search.isShowingPopularPlaces ? "暂无热门地点" : "未找到地点",
+                        systemImage: "magnifyingglass",
+                        description: Text("可以搜索地点名称，或使用右上角地图选点。")
+                    )
                 }
             }
             .navigationTitle("选择地点")
@@ -10552,11 +10574,36 @@ private struct TripPlaceSearchView: View {
                 prompt: "搜索地点"
             )
             .task {
-                await Task.yield()
-                isSearchPresented = true
+                search.search(query: query, userCoord: searchScope?.coordinate, scope: searchScope, suggestPopularPlaces: true)
             }
-            .onChange(of: query) { _, value in search.search(query: searchQuery(for: value), userCoord: nil) }
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
+            .onChange(of: query) { _, value in
+                search.search(query: value, userCoord: searchScope?.coordinate, scope: searchScope, suggestPopularPlaces: true)
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        isSearchPresented = false
+                        showingMapPicker = true
+                    } label: {
+                        Image(systemName: "map")
+                    }
+                    .accessibilityLabel("地图选点")
+                    .disabled(searchScope?.coordinate == nil || resolvingID != nil)
+                }
+            }
+            .sheet(isPresented: $showingMapPicker, onDismiss: {
+                guard let selection = mapSelection else { return }
+                mapSelection = nil
+                onSelect(selection)
+                dismiss()
+            }) {
+                if let coordinate = searchScope?.coordinate {
+                    TripPlaceMapPickerView(initialCoordinate: coordinate) { selection in
+                        mapSelection = selection
+                    }
+                }
+            }
             .alert("无法添加这个地点", isPresented: Binding(
                 get: { resolutionError != nil },
                 set: { if !$0 { resolutionError = nil } }
@@ -10568,19 +10615,23 @@ private struct TripPlaceSearchView: View {
         }
     }
 
-    private func searchQuery(for value: String) -> String {
-        Self.searchQuery(for: value, preferredCityName: preferredCityName)
-    }
-
-    /// Prefixes the keyword with the day's city so results stay in that city.
-    static func searchQuery(for value: String, preferredCityName: String?) -> String {
-        let keyword = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !keyword.isEmpty,
-              let city = preferredCityName?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !city.isEmpty else { return keyword }
-        let cityStem = city.hasSuffix("市") ? String(city.dropLast()) : city
-        guard !keyword.hasPrefix(city), !keyword.hasPrefix(cityStem) else { return keyword }
-        return "\(city) \(keyword)"
+    private func placeRow(_ result: PlaceSearchResult) -> some View {
+        Button { resolve(result) } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(result.name).foregroundStyle(.primary)
+                    if !result.address.isEmpty {
+                        Text(result.address).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                }
+                Spacer()
+                if resolvingID == result.id { ProgressView() }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(resolvingID != nil)
     }
 
     private func resolve(_ result: PlaceSearchResult) {
@@ -10601,22 +10652,191 @@ extension TripPlaceSelection {
     /// The one path from a place search result to the structured city fields
     /// a trip stop stores. Returns nil when the city cannot be determined.
     static func resolve(_ result: PlaceSearchResult) async -> TripPlaceSelection? {
-        let location = CLLocation(latitude: result.coordinate.latitude, longitude: result.coordinate.longitude)
+        await resolve(coordinate: result.coordinate, name: result.name, address: result.address)
+    }
+
+    static func resolve(coordinate: CLLocationCoordinate2D, name: String? = nil, address: String? = nil) async -> TripPlaceSelection? {
+        guard CLLocationCoordinate2DIsValid(coordinate) else { return nil }
+        let location = CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
         let placemark = try? await CLGeocoder().reverseGeocodeLocation(location).first
-        let city = placemark?.locality ?? placemark?.subAdministrativeArea ?? placemark?.administrativeArea
-        guard let city, !city.isEmpty else { return nil }
-        let countryCode = placemark?.isoCountryCode ?? ""
+        guard !Task.isCancelled else { return nil }
+        func nonempty(_ value: String?) -> String? {
+            guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+            return value
+        }
+        let appleCity = nonempty(placemark?.locality) ?? nonempty(placemark?.subAdministrativeArea)
+        let appleCountry = nonempty(placemark?.isoCountryCode)
+        // Use the same overseas hierarchy service as the standard city picker.
+        // A visible map tile does not imply CLGeocoder supports this location.
+        let hierarchy: OpenStreetMapGeocoder.Result?
+        if appleCity == nil || appleCountry == nil {
+            hierarchy = await OpenStreetMapGeocoder.shared.lookupInternationalHierarchy(
+                coordinate: coordinate, language: appleCountry == "CN" ? "zh" : "en"
+            )
+        } else {
+            hierarchy = nil
+        }
+        guard !Task.isCancelled else { return nil }
+        guard let city = nonempty(hierarchy?.cityName) ?? appleCity,
+              let countryCode = nonempty(hierarchy?.countryCode) ?? appleCountry else { return nil }
+        let countryName = nonempty(hierarchy?.countryName) ?? nonempty(placemark?.country)
+            ?? Locale.current.localizedString(forRegionCode: countryCode) ?? countryCode
         let cityIdentifier = await TripCityIdentityResolver.shared.identifier(
-            coordinate: result.coordinate,
+            coordinate: coordinate,
             cityName: city,
             countryCode: countryCode
         )
+        guard !Task.isCancelled else { return nil }
+        let nearbyPlace: PlaceSearchResult?
+        if nonempty(name) == nil && nonempty(placemark?.areasOfInterest?.first) == nil {
+            nearbyPlace = try? await OpenStreetMapGeocoder.shared.nearbyPointOfInterest(at: coordinate)
+        } else {
+            nearbyPlace = nil
+        }
+        guard !Task.isCancelled else { return nil }
+        let detail: OpenStreetMapGeocoder.Result?
+        if nearbyPlace == nil && nonempty(name) == nil && nonempty(placemark?.name) == nil {
+            detail = await OpenStreetMapGeocoder.shared.lookup(coordinate: coordinate)
+        } else {
+            detail = nil
+        }
+        guard !Task.isCancelled else { return nil }
+        let coordinateLabel = String(format: "%.6f, %.6f", coordinate.latitude, coordinate.longitude)
+        let resolvedAddress = [placemark?.country, placemark?.administrativeArea, placemark?.locality, placemark?.thoroughfare, placemark?.subThoroughfare]
+            .compactMap(nonempty).joined(separator: " ")
         return TripPlaceSelection(
-            name: result.name, address: result.address,
-            latitude: result.coordinate.latitude, longitude: result.coordinate.longitude,
+            name: nonempty(name) ?? nonempty(placemark?.areasOfInterest?.first) ?? nearbyPlace?.name ?? nonempty(placemark?.name) ?? nonempty(detail?.pointOfInterestName) ?? "地图选点（\(coordinateLabel)）",
+            address: nonempty(address) ?? nearbyPlace?.address ?? nonempty(resolvedAddress) ?? detail?.address ?? hierarchy?.address ?? coordinateLabel,
+            latitude: coordinate.latitude, longitude: coordinate.longitude,
             cityName: city, cityIdentifier: cityIdentifier, countryCode: countryCode,
-            countryName: placemark?.country ?? "", timeZoneIdentifier: placemark?.timeZone?.identifier
+            countryName: countryName, timeZoneIdentifier: placemark?.timeZone?.identifier
         )
+    }
+}
+
+/// Presentation only: map gestures and city resolution use the shared paths.
+private struct TripPlaceMapPickerView: View {
+    @Environment(\.dismiss) private var dismiss
+    @ScaledMetric(relativeTo: .body) private var selectionPanelHeight: CGFloat = 200
+    let initialCoordinate: CLLocationCoordinate2D
+    let onConfirm: (TripPlaceSelection) -> Void
+    @State private var pickedPoint: PlaceSearchResult?
+    @State private var pickRequestID = UUID()
+    @State private var selection: TripPlaceSelection?
+    @State private var isMoving = false
+    @State private var isResolving = false
+    @State private var resolutionError: String?
+    @State private var centerTrigger = UUID()
+    @State private var radiusTrigger = UUID()
+
+    var body: some View {
+        NavigationStack {
+            MapPickerView(
+                selectedCoord: .constant(nil),
+                radius: .constant(0),
+                address: .constant(""),
+                centerTrigger: centerTrigger,
+                shouldSnapToUser: .constant(false),
+                userCoord: initialCoordinate,
+                radiusTrigger: radiusTrigger,
+                initialRegionMeters: AppConfig.shared.tripPlaceMapInitialSpanKm * 1000,
+                onCenterSelected: { coordinate in
+                    isMoving = false
+                    selection = nil
+                    resolutionError = nil
+                    isResolving = true
+                    pickedPoint = PlaceSearchResult(name: "", address: "", coordinate: coordinate)
+                    pickRequestID = UUID()
+                },
+                onMovementBegan: {
+                    isMoving = true
+                    selection = nil
+                    resolutionError = nil
+                    isResolving = false
+                    pickedPoint = nil
+                    pickRequestID = UUID()
+                }
+            )
+            .overlay {
+                // Fixed target follows the existing important-place picker pattern.
+                ZStack {
+                    Circle().stroke(Color.dfkAccent, lineWidth: 2)
+                        .frame(width: 24, height: 24)
+                    Circle().fill(Color.dfkAccent).frame(width: 6, height: 6)
+                }
+                .allowsHitTesting(false)
+                .accessibilityLabel("地图中心选点")
+            }
+            .safeAreaInset(edge: .bottom) {
+                VStack(alignment: .leading, spacing: 12) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if isMoving {
+                                Text("移动地图，将目标地点对准中心，松手后识别。")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            } else if isResolving {
+                                ProgressView("正在识别地点…")
+                            } else if let selection {
+                                Text(selection.name).font(.headline)
+                                Text(selection.address).font(.subheadline).foregroundStyle(.secondary)
+                            } else {
+                                Text(resolutionError ?? "移动地图选择中心地点，可缩放地图精确选点。")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    HStack {
+                        if resolutionError != nil {
+                            Button("重试识别") {
+                                resolutionError = nil
+                                isResolving = true
+                                pickRequestID = UUID()
+                            }
+                            .dfkPrimaryActionButtonStyle()
+                        }
+                        Button("确认地点") {
+                            guard let selection else { return }
+                            onConfirm(selection)
+                            dismiss()
+                        }
+                        .dfkPrimaryActionButtonStyle()
+                        .disabled(selection == nil || isResolving || isMoving)
+                    }
+                }
+                .padding()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: selectionPanelHeight, alignment: .top)
+                .background(.regularMaterial)
+            }
+            .navigationTitle("地图选点")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button { dismiss() } label: { Image(systemName: "xmark") }
+                        .accessibilityLabel("取消地图选点")
+                }
+            }
+            .task(id: pickRequestID) {
+                guard let point = pickedPoint else { return }
+                let requestID = pickRequestID
+                let task = Task.detached {
+                    await TripPlaceSelection.resolve(point)
+                }
+                let resolved = await withTaskCancellationHandler {
+                    await task.value
+                } onCancel: {
+                    task.cancel()
+                }
+                guard !Task.isCancelled, pickRequestID == requestID, pickedPoint?.id == point.id else { return }
+                selection = resolved
+                isResolving = false
+                if resolved == nil {
+                    resolutionError = "地点信息服务暂时未返回城市信息，已保留选点，请重试。"
+                }
+            }
+        }
     }
 }
 
@@ -10624,7 +10844,7 @@ private struct TripPlaceEditorView: View {
     @Environment(\.dismiss) private var dismiss
     let day: TripDay
     let item: TripItem?
-    let preferredCityName: String?
+    let searchScope: PlaceSearchScope?
     let onSave: (TripPlaceSelection?, Date?, String) -> Void
     @State private var selection: TripPlaceSelection?
     @State private var notes: String
@@ -10636,12 +10856,12 @@ private struct TripPlaceEditorView: View {
         day: TripDay,
         item: TripItem?,
         isPlanned: Bool,
-        preferredCityName: String?,
+        searchScope: PlaceSearchScope?,
         onSave: @escaping (TripPlaceSelection?, Date?, String) -> Void
     ) {
         self.day = day
         self.item = item
-        self.preferredCityName = preferredCityName
+        self.searchScope = searchScope
         self.onSave = onSave
         _selection = State(initialValue: nil)
         _notes = State(initialValue: item?.notes ?? "")
@@ -10700,7 +10920,7 @@ private struct TripPlaceEditorView: View {
                 }
             }
             .sheet(isPresented: $showingPlaceSearch) {
-                TripPlaceSearchView(preferredCityName: selection?.cityName ?? preferredCityName) { selectedPlace in
+                TripPlaceSearchView(searchScope: selection.map { PlaceSearchScope(cityName: $0.cityName, countryCode: $0.countryCode, countryName: $0.countryName, latitude: $0.latitude, longitude: $0.longitude) } ?? searchScope) { selectedPlace in
                     selection = selectedPlace
                     showingPlaceSearch = false
                 }
@@ -10945,7 +11165,7 @@ private struct TripEditorView: View {
             }
         }
         .sheet(item: $addPlaceDay) { day in
-            TripPlaceSearchView(preferredCityName: preferredCityName(for: day)) { selection in
+            TripPlaceSearchView(searchScope: placeSearchScope(for: day)) { selection in
                 save(
                     selection,
                     arrivalTime: nil,
@@ -10959,7 +11179,7 @@ private struct TripEditorView: View {
                 day: target.day,
                 item: target.item,
                 isPlanned: editsPlan,
-                preferredCityName: target.item?.cityName ?? preferredCityName(for: target.day)
+                searchScope: placeSearchScope(for: target.day, item: target.item)
             ) { selection, arrivalTime, notes in
                 save(selection, arrivalTime: arrivalTime, notes: notes, target: target)
                 placeTarget = nil
@@ -11227,10 +11447,12 @@ private struct TripEditorView: View {
         .buttonStyle(.plain)
     }
 
-    private func preferredCityName(for day: TripDay) -> String? {
-        editorIndexBox.index.citiesByDay[day.id]?
-            .max(by: { $0.orderIndex < $1.orderIndex })?
-            .cityName
+    private func placeSearchScope(for day: TripDay, item: TripItem? = nil) -> PlaceSearchScope? {
+        if let item, let cityName = item.cityName, !cityName.isEmpty {
+            return PlaceSearchScope(cityName: cityName, countryCode: item.countryCode ?? "", countryName: item.countryName ?? "", latitude: item.latitude, longitude: item.longitude)
+        }
+        guard let city = editorIndexBox.index.citiesByDay[day.id]?.last else { return nil }
+        return PlaceSearchScope(cityName: city.cityName, countryCode: city.countryCode, countryName: city.countryName, latitude: city.latitude, longitude: city.longitude)
     }
 
     /// One pass over the queries per body: per-day rows, stop sequence numbers
@@ -12564,8 +12786,11 @@ extension TripEditorView {
             reference = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
         }
 
-        let query = TripPlaceSearchView.searchQuery(for: entry.name, preferredCityName: entry.cityName)
-        let candidates = await search.candidates(for: query, near: reference)
+        let city = cities.first { cityStem($0.cityName) == cityStem(entry.cityName ?? "") }
+        let scope = city.map {
+            PlaceSearchScope(cityName: $0.cityName, countryCode: $0.countryCode, countryName: $0.countryName, latitude: $0.latitude, longitude: $0.longitude)
+        }
+        let candidates = await search.candidates(for: entry.name, near: reference, scope: scope)
         let wantedKey = normalizedPlaceSearchKey(entry.name)
         let maxDistance = AppConfig.shared.tripAIPlaceMatchMaxDistanceKm * 1000
         let match = candidates.first { candidate in

@@ -1164,6 +1164,7 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
     var currentAddress: String = "正在解析位置..."
     private var pathMonitor: NWPathMonitor?
     private var lastInterfaceType: NWInterface.InterfaceType?
+    private var stationaryRegionUpdateTask: Task<Void, Never>?
     
     /// UI 层“是否在移动”的稳定判断（带滞回），用于“今日正在记录”卡片标题等。
     /// 目标：避免走路时因为 speed 抖动/传感器短暂 stationay 而快速切回“正在停留”。
@@ -1654,13 +1655,15 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
             return
         }
 
+        stationaryRegionUpdateTask?.cancel()
+        stationaryRegionUpdateTask = nil
         print("🚀 Status change detected! Forcing high accuracy boost...")
         isUsingAutomaticStationaryLowPower = false
         stationaryLocationWindow.removeAll()
         stationaryLowPowerAnchor = nil
         
         // 0. 设置 10 分钟出门保护期，覆盖大多数步行出门的起步阶段，防止过早降频造成直线轨迹
-        departureBoostEndTime = Date().addingTimeInterval(10 * 60)
+        departureBoostEndTime = Date().addingTimeInterval(AppConfig.shared.departureBoostDuration)
         
         // 在现有会话上提升精度，避免网络/运动事件反复停止连续定位。
         locationManager.allowsBackgroundLocationUpdates = isAlwaysAuthorized
@@ -1812,21 +1815,21 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
     private func setupNetworkMonitoring() {
         pathMonitor = NWPathMonitor()
         pathMonitor?.pathUpdateHandler = { [weak self] path in
-            guard let self = self else { return }
-            let currentType = path.availableInterfaces.first?.type
+            guard let self = self, path.status == .satisfied else { return }
+            // Available interfaces may include Wi-Fi even while cellular is
+            // carrying the connection. Inspect the active path instead.
+            let currentType: NWInterface.InterfaceType? = path.usesInterfaceType(.wifi)
+                ? .wifi : (path.usesInterfaceType(.cellular) ? .cellular : nil)
             
             Task { @MainActor in
                 // 核心逻辑：如果从 WiFi 切换到蜂窝数据，大概率是出门了
                 if self.lastInterfaceType == .wifi && currentType == .cellular {
-                    // Wi-Fi can drop while the phone stays indoors overnight.
-                    // A network change alone must not undo a confirmed low-power
-                    // stay; Motion, Visit, region exit and significant changes
-                    // remain available to detect departure.
-                    if !self.isUsingAutomaticStationaryLowPower
-                        || HealthManager.shared.isMoving {
-                        print("🌐 Network switched from WiFi to Cellular; boosting location.")
-                        self.forceHighAccuracyBoost()
-                    }
+                    // This is an early sampling signal, not proof of departure.
+                    // Requiring Motion here defeats the fallback when riding is
+                    // still classified as stationary. Keep the stay intact and
+                    // use the existing bounded boost to obtain GPS evidence.
+                    print("🌐 Network switched from WiFi to Cellular; boosting location.")
+                    self.forceHighAccuracyBoost()
                 }
                 self.lastInterfaceType = currentType
             }
@@ -2372,6 +2375,8 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
 
 
     func stopTracking() {
+        stationaryRegionUpdateTask?.cancel()
+        stationaryRegionUpdateTask = nil
         locationManager.stopUpdatingLocation()
         locationManager.stopMonitoringSignificantLocationChanges()
         locationManager.stopMonitoringVisits()
@@ -2991,7 +2996,7 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
             // The power decision uses its own clustered observation window.
             // Neither the UI moving label nor a provisional footprint start
             // can veto a real long indoor stay.
-            let anchor = isFreshLocation
+            let anchor = isFreshLocation && Date() >= departureBoostEndTime
                 ? stationaryAnchor(for: location, motion: motion, isMovingBySensor: isMovingBySensor)
                 : nil
             let shouldUseStationaryLowPower = anchor != nil
@@ -3276,7 +3281,17 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
                 return true
             }
 
-            guard isMovingBySensor, let previousCandidate else { return false }
+            guard let previousCandidate,
+                  isPlausibleDepartureCandidate(
+                    from: startLoc, to: previousCandidate, isSamePlace: false
+                  ) else { return false }
+            // Core Motion can remain stationary/unknown during a ride. Two
+            // accurate outward fixes with reported movement can corroborate
+            // departure without waiting for the larger drift-distance gate.
+            // Keep the same interval/progress checks for both evidence sources.
+            let hasReportedMovement = previousCandidate.speed >= AppConfig.shared.departureConfirmationMinAverageSpeed
+                && location.speed >= AppConfig.shared.departureConfirmationMinAverageSpeed
+            guard isMovingBySensor || hasReportedMovement else { return false }
             let interval = location.timestamp.timeIntervalSince(previousCandidate.timestamp)
             guard interval >= AppConfig.shared.departureConfirmationMinInterval,
                   interval <= AppConfig.shared.departureConfirmationMaxInterval else { return false }
@@ -3349,6 +3364,8 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
         shouldRequestLiveActivityRecovery: Bool
     ) {
         guard potentialStopStartLocation != nil else { return }
+        stationaryRegionUpdateTask?.cancel()
+        stationaryRegionUpdateTask = nil
         potentialStopStartLocation = nil
         pendingDepartureLocation = nil
         clearOngoingPlaceOverride()
@@ -3562,56 +3579,75 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
 
     private func updateRegionMonitoring(isStationary: Bool) {
         let identifier = "StationaryWakeupRegion"
-        
-        if isStationary {
-            guard let center = (stationaryLowPowerAnchor ?? potentialStopStartLocation)?.coordinate else { return }
-            let radius = max(AppConfig.shared.stationaryWakeupRegionRadius,
-                             AppConfig.shared.lowPowerDwellDistance)
-            
-            // 检查是否已经存在该区域，并且中心点没有发生大的变化
-            if let existingRegion = locationManager.monitoredRegions.first(where: { $0.identifier == identifier }) as? CLCircularRegion {
-                let existingLocation = CLLocation(latitude: existingRegion.center.latitude, longitude: existingRegion.center.longitude)
-                let newLocation = CLLocation(latitude: center.latitude, longitude: center.longitude)
-                if newLocation.distance(from: existingLocation) < AppConfig.shared.regionReuseDistanceThreshold
-                    && existingRegion.radius >= radius {
-                    return // 已经有一个相近的区域在监控，不需要重新启动
-                } else {
-                    locationManager.stopMonitoring(for: existingRegion)
-                }
-            }
-            
-            // The exit region must contain the accepted indoor drift cluster;
-            // otherwise entering low power can immediately fire a false exit.
-            // Motion remains the early departure signal, with region exit as backup.
-            let region = CLCircularRegion(center: center, radius: radius, identifier: identifier)
-            region.notifyOnEntry = false
-            region.notifyOnExit = true
-            locationManager.startMonitoring(for: region)
-        } else {
-            // 移动中，清除地理围栏
-            if let existingRegion = locationManager.monitoredRegions.first(where: { $0.identifier == identifier }) {
+        stationaryRegionUpdateTask?.cancel()
+        stationaryRegionUpdateTask = nil
+        let existingRegion = locationManager.monitoredRegions.first {
+            $0.identifier == identifier
+        } as? CLCircularRegion
+
+        guard isStationary, isTracking, isAuthorized,
+              let anchor = stationaryLowPowerAnchor ?? potentialStopStartLocation else {
+            if let existingRegion {
                 locationManager.stopMonitoring(for: existingRegion)
             }
+            return
+        }
+
+        stationaryRegionUpdateTask = Task { @MainActor [weak self] in
+            // Stored stay anchors are GCJ-02; system geofences require WGS-84.
+            // Conversion and reuse-distance calculation run off the main actor.
+            let prepared = await Self.prepareStationaryWakeupRegion(
+                anchor: anchor, existingCenter: existingRegion?.center,
+                existingRadius: existingRegion?.radius
+            )
+            guard !Task.isCancelled, let self, self.isTracking, self.isAuthorized else { return }
+            guard !prepared.reuseExisting else { return }
+            if let existingRegion {
+                self.locationManager.stopMonitoring(for: existingRegion)
+            }
+            let region = CLCircularRegion(
+                center: prepared.center, radius: prepared.radius, identifier: identifier
+            )
+            region.notifyOnEntry = false
+            region.notifyOnExit = true
+            self.locationManager.startMonitoring(for: region)
         }
     }
-    
+
+    @concurrent
+    static func prepareStationaryWakeupRegion(
+        anchor: CLLocation,
+        existingCenter: CLLocationCoordinate2D?,
+        existingRadius: CLLocationDistance?
+    ) async -> (center: CLLocationCoordinate2D, radius: CLLocationDistance, reuseExisting: Bool) {
+        let center = anchor.wgs84FromGCJ02.coordinate
+        let radius = max(AppConfig.shared.stationaryWakeupRegionRadius,
+                         AppConfig.shared.lowPowerDwellDistance)
+        let reuseExisting: Bool
+        if let existingCenter, let existingRadius {
+            reuseExisting = CLLocation(latitude: existingCenter.latitude, longitude: existingCenter.longitude)
+                .distance(from: CLLocation(latitude: center.latitude, longitude: center.longitude))
+                < AppConfig.shared.regionReuseDistanceThreshold && existingRadius >= radius
+        } else {
+            reuseExisting = false
+        }
+        return (center, radius, reuseExisting)
+    }
+
     func locationManager(_ manager: CLLocationManager, didExitRegion region: CLRegion) {
         if region.identifier == "StationaryWakeupRegion" {
             print("🚧 Exited stationary region! Waking up GPS immediately...")
-            transitionToMovingAfterConfirmedDeparture(
-                source: "region-exit",
-                shouldRequestLiveActivityRecovery: true
-            )
-            // 统一通过 forceHighAccuracyBoost 处理，确保出门保护期和传感器重启一并执行
+            // Region exits are coarse wake signals, not a fresh departure fix.
+            // Only the shared GPS confirmation path may close the stay/notify.
+            stationaryRegionUpdateTask?.cancel()
+            stationaryRegionUpdateTask = nil
             HealthManager.shared.stopActivityTracking()
             HealthManager.shared.startActivityTracking()
             forceHighAccuracyBoost()
-            
-            // 移除监听（已移动，围栅失效）
             manager.stopMonitoring(for: region)
         }
     }
-    
+
     private func analyzeOngoingStay(at _: CLLocation) {
         let place = matchedPlace
         
@@ -5738,7 +5774,23 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
 
 // MARK: - 坐标系转换扩展 (WGS-84 -> GCJ-02)
 extension CLLocation {
-    var gcj02: CLLocation {
+    /// Invert the existing map transform for system APIs. Call off main.
+    /// The fixed iterations are numerical refinement, not a business threshold.
+    nonisolated var wgs84FromGCJ02: CLLocation {
+        var estimate = coordinate
+        for _ in 0..<6 {
+            let mapped = CLLocation(latitude: estimate.latitude, longitude: estimate.longitude).gcj02.coordinate
+            estimate.latitude += coordinate.latitude - mapped.latitude
+            estimate.longitude += coordinate.longitude - mapped.longitude
+        }
+        return CLLocation(
+            coordinate: estimate, altitude: altitude,
+            horizontalAccuracy: horizontalAccuracy, verticalAccuracy: verticalAccuracy,
+            course: course, speed: speed, timestamp: timestamp
+        )
+    }
+
+    nonisolated var gcj02: CLLocation {
         let a = 6378245.0
         let ee = 0.00669342162296594323
         

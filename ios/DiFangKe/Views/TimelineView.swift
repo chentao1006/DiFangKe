@@ -6970,15 +6970,18 @@ private struct ContinuousTimelineRow: View {
             .frame(width: ContinuousTimelineLayout.markerSize)
 
             VStack(alignment: .leading, spacing: 8) {
-                if item.isTransport {
-                    Text(transportLineText)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .padding(.top, 5)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                        .onTapGesture(perform: onTap)
+                if case .transport(let transport) = item {
+                    HStack {
+                        Text(transportLineText)
+                            .font(titleFont)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                            .onTapGesture(perform: onTap)
+                        DashboardSummaryInfo(transport: transport)
+                    }
+                    .frame(height: markerSize, alignment: .center)
                 } else {
                     VStack(alignment: .leading, spacing: 5) {
                         Text(title)

@@ -454,6 +454,21 @@
 	<key>TRIP_AI_STREAM_REFRESH_INTERVAL</key>
 	<real>0.06</real>
 	<!-- AI 行程规划：新增地点的搜索结果与参考城市/相邻地点的最大距离（公里），超出视为未找到 -->
+	<!-- 城市景点：按 POI 类别读取，公里 / 条数 / 秒 -->
+	<key>TRIP_POPULAR_PLACES_RADIUS_KM</key><real>15</real>
+	<key>TRIP_POPULAR_PLACES_LIMIT</key><integer>30</integer>
+	<key>TRIP_POI_REQUEST_TIMEOUT</key><real>20</real>
+	<key>TRIP_POPULAR_APPLE_CATEGORIES</key>
+	<array><string>MKPOICategoryMuseum</string><string>MKPOICategoryNationalPark</string><string>MKPOICategoryZoo</string><string>MKPOICategoryAmusementPark</string></array>
+	<key>TRIP_POPULAR_OSM_CATEGORY_QUERY</key><string>[tourism=attraction]</string>
+	<!-- 空白地图选点匹配附近景点的最大距离（米） -->
+	<key>TRIP_MAP_POI_MATCH_RADIUS_METERS</key><real>80</real>
+	<!-- 行程地图选点：初始展示城市及周边的跨度（公里） -->
+	<key>TRIP_PLACE_MAP_INITIAL_SPAN_KM</key>
+	<real>60</real>
+	<!-- 行程地点搜索半径（公里） -->
+	<key>TRIP_PLACE_SEARCH_RADIUS_KM</key>
+	<real>50</real>
 	<key>TRIP_AI_PLACE_MATCH_MAX_DISTANCE_KM</key>
 	<real>150</real>
 	<!-- AI 行程规划：步行/跑步前往下一站的最远合理距离（公里），超出时不采用 AI 给出的这类交通方式 -->

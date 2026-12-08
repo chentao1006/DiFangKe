@@ -3328,10 +3328,6 @@ struct FullscreenImageItem: View {
                                     .frame(width: 32, height: 32)
                                     .rotationEffect(.degrees(-90))
                             }
-                            .padding(12)
-                            .background(.regularMaterial)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                            .shadow(radius: 5)
                         }
                     }
             } else if loadFailed {

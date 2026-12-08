@@ -257,6 +257,14 @@ class AppConfig {
     var tripAIHistoryMessageLimit: Int { max(0, int(forKey: "TRIP_AI_HISTORY_MESSAGE_LIMIT")) }
     var tripAITemperature: Double { double(forKey: "TRIP_AI_TEMPERATURE") }
     var tripAIStreamRefreshInterval: TimeInterval { double(forKey: "TRIP_AI_STREAM_REFRESH_INTERVAL") }
+    var tripPopularPlacesRadiusKm: Double { double(forKey: "TRIP_POPULAR_PLACES_RADIUS_KM") }
+    var tripPopularPlacesLimit: Int { int(forKey: "TRIP_POPULAR_PLACES_LIMIT") }
+    var tripPOIRequestTimeout: Double { double(forKey: "TRIP_POI_REQUEST_TIMEOUT") }
+    var tripPopularAppleCategories: [String] { stringArray(forKey: "TRIP_POPULAR_APPLE_CATEGORIES") }
+    var tripPopularOSMCategoryQuery: String { string(forKey: "TRIP_POPULAR_OSM_CATEGORY_QUERY") }
+    var tripMapPOIMatchRadiusMeters: Double { double(forKey: "TRIP_MAP_POI_MATCH_RADIUS_METERS") }
+    var tripPlaceMapInitialSpanKm: Double { double(forKey: "TRIP_PLACE_MAP_INITIAL_SPAN_KM") }
+    var tripPlaceSearchRadiusKm: Double { double(forKey: "TRIP_PLACE_SEARCH_RADIUS_KM") }
     var tripAIPlaceMatchMaxDistanceKm: Double { double(forKey: "TRIP_AI_PLACE_MATCH_MAX_DISTANCE_KM") }
     var tripAIWalkingMaxKm: Double { double(forKey: "TRIP_AI_WALKING_MAX_KM") }
     var tripAICyclingMaxKm: Double { double(forKey: "TRIP_AI_CYCLING_MAX_KM") }

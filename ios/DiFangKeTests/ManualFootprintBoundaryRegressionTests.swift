@@ -803,14 +803,76 @@ final class ManualFootprintBoundaryRegressionTests: XCTestCase {
             timestamp: now
         )
 
-        XCTAssertTrue(LocationManager.hasConfirmedDeparture(
+        // Continuous GPS movement must work even if Core Motion misses it.
+        for sensorIsMoving in [true, false] {
+            XCTAssertTrue(LocationManager.hasConfirmedDeparture(
+                from: anchor,
+                to: continuedFix,
+                isSamePlace: false,
+                isMovingBySensor: sensorIsMoving,
+                previousCandidate: firstOutsideFix,
+                now: now
+            ))
+        }
+        XCTAssertFalse(LocationManager.hasConfirmedDeparture(
             from: anchor,
             to: continuedFix,
             isSamePlace: false,
-            isMovingBySensor: true,
+            isMovingBySensor: false,
+            now: now
+        ))
+        XCTAssertFalse(LocationManager.hasConfirmedDeparture(
+            from: anchor,
+            to: continuedFix,
+            isSamePlace: true,
+            isMovingBySensor: false,
             previousCandidate: firstOutsideFix,
             now: now
         ))
+        let shiftedFixWithoutSpeed = CLLocation(
+            coordinate: continuedFix.coordinate,
+            altitude: 0,
+            horizontalAccuracy: 15,
+            verticalAccuracy: 10,
+            course: -1,
+            speed: -1,
+            timestamp: now
+        )
+        XCTAssertFalse(LocationManager.hasConfirmedDeparture(
+            from: anchor,
+            to: shiftedFixWithoutSpeed,
+            isSamePlace: false,
+            isMovingBySensor: false,
+            previousCandidate: firstOutsideFix,
+            now: now
+        ))
+    }
+
+    func testStationaryWakeupRegionUsesSystemCoordinatesAndReplacesOldMapCenter() async {
+        let systemLocation = CLLocation(latitude: 25.10, longitude: 102.73)
+        let mapAnchor = await Task.detached { systemLocation.gcj02 }.value
+        let prepared = await LocationManager.prepareStationaryWakeupRegion(
+            anchor: mapAnchor, existingCenter: mapAnchor.coordinate,
+            existingRadius: AppConfig.shared.stationaryWakeupRegionRadius
+        )
+        XCTAssertEqual(prepared.center.latitude, systemLocation.coordinate.latitude, accuracy: 0.0000001)
+        XCTAssertEqual(prepared.center.longitude, systemLocation.coordinate.longitude, accuracy: 0.0000001)
+        XCTAssertFalse(prepared.reuseExisting)
+
+        let reused = await LocationManager.prepareStationaryWakeupRegion(
+            anchor: mapAnchor, existingCenter: prepared.center, existingRadius: prepared.radius
+        )
+        XCTAssertTrue(reused.reuseExisting)
+    }
+
+    func testStationaryWakeupRegionLeavesCoordinatesOutsideChinaUnchanged() async {
+        let anchor = CLLocation(latitude: 51.5074, longitude: -0.1278)
+        let prepared = await LocationManager.prepareStationaryWakeupRegion(
+            anchor: anchor, existingCenter: nil, existingRadius: nil
+        )
+        XCTAssertEqual(prepared.center.latitude, anchor.coordinate.latitude)
+        XCTAssertEqual(prepared.center.longitude, anchor.coordinate.longitude)
+        XCTAssertFalse(prepared.reuseExisting)
     }
 
     func testCurrentStayKeepsEarlierOverlappingPersistedStart() {

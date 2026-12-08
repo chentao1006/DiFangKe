@@ -32,6 +32,7 @@ private struct DashboardMeter {
     var previous: CLLocation?
     var lastFixTime: Date?
     var hasCourse = false
+    var timestamps: [Date] = []
     var coordinates: [CLLocationCoordinate2D] = []
     private var previousSpeedSample: (speed: Double, time: Date)?
     var groundSpeed = 0.0
@@ -97,6 +98,7 @@ private struct DashboardMeter {
                 }
                 previous = location
                 coordinates.append(mapped.coordinate)
+                timestamps.append(location.timestamp)
             }
             if coordinates.count >= 2 {
                 let line = MKPolyline(coordinates: coordinates, count: coordinates.count)
@@ -191,7 +193,7 @@ private struct DashboardMeter {
 
 struct FootprintDashboard: View {
     let locationManager: LocationManager
-    let onFinish: (DashboardSummary) -> Void
+    let onFinish: (DashboardSummary?) -> Void
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("dashboardPortraitMapFraction") private var portraitFraction = 0.5
@@ -217,7 +219,7 @@ struct FootprintDashboard: View {
     @ScaledMetric(relativeTo: .largeTitle) private var elapsedFontSize: CGFloat = 44
     @State private var samples = AsyncStream<DashboardSample>.makeStream()
 
-    init(locationManager: LocationManager, onFinish: @escaping (DashboardSummary) -> Void) {
+    init(locationManager: LocationManager, onFinish: @escaping (DashboardSummary?) -> Void) {
         self.onFinish = onFinish
         self.locationManager = locationManager
         _position = State(initialValue: locationManager.lastLocation.map { Self.streetCamera($0, heading: nil) } ?? .automatic)
@@ -439,7 +441,12 @@ struct FootprintDashboard: View {
                 guard !Task.isCancelled else { break }
                 meter.accept(sample)
                 if case let .finish(end, displayedWeather, source) = sample {
-                    let summary = DashboardSummary(meter: meter, end: end, displayedWeather: displayedWeather, source: source)
+                    let qualifies = TimelineBuilder.meetsTransportMinimums(
+                        distance: meter.reading.kilometers * 1000, duration: end.timeIntervalSince(meter.start)
+                    ) && TimelineBuilder.meetsTransportSpan(TimelineBuilder.calculateMaxDiameter(meter.coordinates))
+                    let summary = qualifies ? DashboardSummary(meter: meter, end: end,
+                        displayedWeather: displayedWeather, source: source) : nil
+                    if !qualifies { meter.originLookup?.cancel() }
                     await MainActor.run { onFinish(summary) }
                     break
                 }
@@ -599,7 +606,9 @@ private struct SegmentSpeed: View {
 }
 
 struct DashboardSummary: Identifiable {
-    let id = UUID()
+    let id: UUID
+    let start: Date
+    let transport: TransportType?
     let range: String
     let duration: String
     let distance: String
@@ -609,9 +618,10 @@ struct DashboardSummary: Identifiable {
     fileprivate let origin: CLLocation?
     fileprivate let destination: CLLocation?
     fileprivate let originLookup: Task<(name: String, city: String?), Never>?
+    let archivedPoints: [CodableCoordinate]
     let coordinates: [CLLocationCoordinate2D]
     let routes: BrowseRouteBatch
-    let brandSlogan = AppConfig.shared.randomShareBrandSlogan()
+    let brandSlogan: String
     let weatherHours: [(start: Date, location: CLLocation)]
     let end: Date
 
@@ -622,6 +632,17 @@ struct DashboardSummary: Identifiable {
             value?.formatted(.number.precision(.fractionLength(places))) ?? "—"
         }
         let seconds = max(0, end.timeIntervalSince(meter.start))
+        id = UUID()
+        start = meter.start
+        brandSlogan = AppConfig.shared.randomShareBrandSlogan()
+        let meters = meter.reading.kilometers * 1000
+        if meter.coordinates.count >= 2, meters > 0, seconds > 0,
+           meters / seconds * 3.6 >= AppConfig.shared.speedThresholdStationary {
+            transport = TransportType.from(speed: meters / seconds, duration: seconds,
+                                           distanceMeters: meters, pointCount: meter.coordinates.count)
+        } else {
+            transport = nil
+        }
         let finishDate: Date.FormatStyle.DateStyle = Calendar.current.isDate(meter.start, inSameDayAs: end) ? .omitted : .abbreviated
         range = meter.start.formatted(date: .abbreviated, time: .shortened) + " – " + end.formatted(date: finishDate, time: .shortened)
         duration = Duration.seconds(seconds.rounded(.down)).formatted(.time(pattern: .hourMinuteSecond))
@@ -633,6 +654,7 @@ struct DashboardSummary: Identifiable {
         origin = meter.origin
         destination = meter.previous
         originLookup = meter.originLookup
+        archivedPoints = zip(meter.coordinates, meter.timestamps).map { CodableCoordinate(lat: $0.0.latitude, lon: $0.0.longitude, timestamp: $0.1) }
         coordinates = meter.coordinates
         fallbackWeather = displayedWeather.map {
             DashboardWeatherHistory(conditions: [.init(id: $0.symbolName, description: $0.condition.description)],
@@ -641,6 +663,104 @@ struct DashboardSummary: Identifiable {
         }
         self.end = end
         weatherHours = meter.weatherHours
+    }
+}
+
+private struct SavedDashboard: Codable {
+    let id: UUID
+    let start, end: Date
+    let title: String
+    let city: String?
+    let transport: TransportType?
+    let range, duration, distance, average, highest, altitude, slogan: String
+    let points: [CodableCoordinate]
+    let weather: DashboardWeatherHistory?
+}
+
+private extension DashboardSummary {
+    init(saved: SavedDashboard) {
+        id = saved.id
+        start = saved.start
+        end = saved.end
+        range = saved.range
+        duration = saved.duration
+        distance = saved.distance
+        average = saved.average
+        highest = saved.highest
+        altitude = saved.altitude
+        transport = saved.transport
+        brandSlogan = saved.slogan
+        origin = nil
+        destination = nil
+        originLookup = nil
+        weatherHours = []
+        fallbackWeather = saved.weather
+        let points = saved.points.map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
+        archivedPoints = saved.points
+        coordinates = points
+        routes = points.count < 2 ? .empty : BrowseRouteBatch(lines: [.init(polyline: MKPolyline(coordinates: points, count: points.count), dashed: false)])
+    }
+}
+
+actor DashboardArchive {
+    static let shared = DashboardArchive()
+
+    fileprivate func save(_ summary: DashboardSummary, title: String, city: String?, type: TransportType?, weather: DashboardWeatherHistory?) throws {
+        let record = SavedDashboard(id: summary.id, start: summary.start, end: summary.end, title: title, city: city,
+            transport: type, range: summary.range, duration: summary.duration, distance: summary.distance,
+            average: summary.average, highest: summary.highest, altitude: summary.altitude, slogan: summary.brandSlogan,
+            points: summary.archivedPoints, weather: weather)
+        let filename = "\(summary.start.timeIntervalSince1970)_\(summary.end.timeIntervalSince1970)_\(summary.id).json"
+        try JSONEncoder().encode(record).write(to: DashboardRouteArchive.directory().appendingPathComponent(filename), options: .atomic)
+    }
+
+    func open(_ url: URL) throws -> (DashboardSummary, String, String?) {
+        let saved = try JSONDecoder().decode(SavedDashboard.self, from: Data(contentsOf: url))
+        return (DashboardSummary(saved: saved), saved.title, saved.city)
+    }
+}
+
+struct DashboardSummaryInfo: View {
+    let transport: Transport
+    @State private var matches: [URL] = []
+    @State private var opened: DashboardSummary?
+    @State private var title = ""
+    @State private var city: String?
+    @State private var failure = false
+    @AppStorage("dashboardArchiveRevision") private var revision = ""
+    var body: some View {
+        HStack(spacing: 0) {
+            if matches.count == 1, let file = matches.first {
+                Button { open(file) } label: { Image(systemName: "info.circle") }
+                    .dfkCircleGlassButtonStyle(diameter: 26)
+            } else if matches.count > 1 {
+                Menu {
+                    ForEach(matches, id: \.self) { file in
+                        if let time = Double(String(file.lastPathComponent.prefix { $0 != "_" })) {
+                            Button(Date(timeIntervalSince1970: time).formatted(date: .omitted, time: .standard)) { open(file) }
+                        }
+                    }
+                } label: { Image(systemName: "info.circle") }.dfkCircleGlassButtonStyle(diameter: 26)
+            }
+        }
+        .accessibilityLabel("查看行程小结")
+        .task(id: "\(transport.startTime)_\(transport.endTime)_\(revision)") {
+            let files = try? await Task.detached { try DashboardRouteArchive.matches(start: transport.startTime, end: transport.endTime) }.value
+            if !Task.isCancelled { matches = files ?? [] }
+        }
+        .sheet(item: $opened) { DashboardSummarySheet(summary: $0, savedTitle: title, savedCity: city) }
+        .alert("无法读取行程小结", isPresented: $failure) { Button("好") {} }
+    }
+
+    private func open(_ file: URL) {
+        Task {
+            do {
+                let result = try await DashboardArchive.shared.open(file)
+                title = result.1
+                city = result.2
+                opened = result.0
+            } catch { failure = true }
+        }
     }
 }
 
@@ -656,8 +776,8 @@ private struct DashboardWeatherIcon: View {
     }
 }
 
-private struct DashboardWeatherHistory {
-    struct Condition: Identifiable {
+private struct DashboardWeatherHistory: Codable {
+    struct Condition: Identifiable, Codable {
         let id: String
         let description: String
     }
@@ -692,6 +812,13 @@ private extension DashboardSummary {
 
 struct DashboardSummarySheet: View {
     let summary: DashboardSummary
+    var savedTitle: String? = nil
+    var savedCity: String? = nil
+    @State private var chosenType: TransportType?
+    @State private var saving = false
+    @State private var saved = false
+    @State private var saveFailed = false
+    @AppStorage("dashboardArchiveRevision") private var archiveRevision = ""
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var systemScheme
     @State private var city: String?
@@ -760,18 +887,40 @@ struct DashboardSummarySheet: View {
                 VStack(spacing: 10) {
                     ExportThemePicker(title: "卡片外观", selection: $selectedTheme)
                         .padding(.horizontal)
-                    Button(action: share) {
-                        Label("分享行程", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity)
+                    HStack {
+                        if savedTitle == nil {
+                            Button {
+                                saving = true
+                                Task {
+                                    defer { saving = false }
+                                    do {
+                                        try await DashboardArchive.shared.save(summary, title: customTitle ?? routeTitle, city: city,
+                                            type: chosenType ?? summary.transport, weather: historicalWeather ?? summary.fallbackWeather)
+                                        archiveRevision = UUID().uuidString
+                                        TimelineBuilder.timelineCache.removeAll()
+                                        NotificationCenter.default.post(name: Notification.Name("FootprintDataChanged"), object: nil)
+                                        saved = true
+                                    } catch { saveFailed = true }
+                                }
+                            } label: { Label(saved ? "已保存" : "保存", systemImage: "tray.and.arrow.down") }
+                            .dfkPrimaryActionButtonStyle()
+                            .disabled(saving || saved)
+                        }
+                        Button(action: share) {
+                            Label("分享行程", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity)
+                        }
+                        .dfkPrimaryActionButtonStyle()
                     }
-                    .dfkPrimaryActionButtonStyle()
-                    .disabled(!summary.coordinates.isEmpty && !resolvedEndpoints && customTitle == nil)
+                    .disabled(savedTitle == nil && !summary.coordinates.isEmpty && !resolvedEndpoints && customTitle == nil)
                     .padding(.horizontal)
                     .padding(.bottom, 8)
                 }
             }
         }
         .presentationDragIndicator(.visible)
+        .alert("保存失败，请重试", isPresented: $saveFailed) { Button("好") {} }
         .task(id: summary.id) {
+            if let savedTitle { routeTitle = savedTitle; city = savedCity; return }
             guard let origin = summary.origin, let destination = summary.destination,
                   let first = summary.coordinates.first, let last = summary.coordinates.last else { return }
             let container = context.container
@@ -816,6 +965,7 @@ struct DashboardSummarySheet: View {
             Button("保存") {
                 let title = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                 customTitle = title.isEmpty ? nil : title
+                saved = false
             }
         }
         .task { historicalWeather = await summary.historicalWeather() }
@@ -828,6 +978,14 @@ struct DashboardSummarySheet: View {
     }
 
     private let cardPadding: CGFloat = 20
+
+    private var transportIcon: some View {
+        Image(systemName: (chosenType ?? summary.transport)?.sfSymbol ?? "questionmark.circle")
+            .resizable()
+            .scaledToFit()
+            .frame(width: 26, height: 26)
+            .foregroundStyle(Color.dfkAccent)
+    }
 
     private func card(forSharing: Bool, mapImage: UIImage? = nil, headerLimit: CGFloat, viewport: CGRect? = nil) -> some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -846,22 +1004,40 @@ struct DashboardSummarySheet: View {
                         Label(city, systemImage: "location.circle.fill")
                             .font(.subheadline.weight(.medium))
                     }
-                    HStack(alignment: .top, spacing: 6) {
-                        Text(customTitle ?? routeTitle)
-                            .font(.system(.title3, design: .rounded, weight: .semibold))
-                            .fixedSize(horizontal: false, vertical: true)
-                        if !forSharing {
-                            Button {
-                                titleDraft = customTitle ?? routeTitle
-                                editingTitle = true
-                            } label: {
-                                Image(systemName: "pencil").font(.caption.weight(.semibold))
+                    HStack(alignment: .center, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(alignment: .top, spacing: 6) {
+                                Text(customTitle ?? routeTitle)
+                                    .font(.system(.title3, design: .rounded, weight: .semibold))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if !forSharing {
+                                    Button {
+                                        titleDraft = customTitle ?? routeTitle
+                                        editingTitle = true
+                                    } label: {
+                                        Image(systemName: "pencil").font(.caption.weight(.semibold))
+                                    }
+                                    .dfkCircleGlassButtonStyle(diameter: 24)
+                                    .accessibilityLabel("编辑行程标题")
+                                }
                             }
-                            .dfkCircleGlassButtonStyle(diameter: 24)
-                            .accessibilityLabel("编辑行程标题")
+                            Text(summary.range).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        if forSharing {
+                            transportIcon.frame(width: 44, height: 44)
+                        } else {
+                            Menu {
+                                ForEach(TransportType.allCases, id: \.self) { type in
+                                    Button { chosenType = type; saved = false } label: {
+                                        Label(type.localizedName, systemImage: type.sfSymbol)
+                                    }
+                                }
+                            } label: { transportIcon }
+                            .dfkCircleGlassButtonStyle(diameter: 44)
+                            .accessibilityLabel("交通方式，\((chosenType ?? summary.transport)?.localizedName ?? "未判定")")
                         }
                     }
-                    Text(summary.range).font(.subheadline).foregroundStyle(.secondary)
                 }
                 .padding(cardPadding)
                 Grid(alignment: .topLeading, horizontalSpacing: 16, verticalSpacing: 14) {

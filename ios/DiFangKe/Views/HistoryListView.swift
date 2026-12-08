@@ -133,6 +133,7 @@ private struct HistoryCalendarDayIndex {
     let transportsByDay: [Date: [TransportRecord]]
     let locationLabelsByDay: [Date: [String]]
     let historyYears: [(year: Int, date: Date)]
+    let months: [Date]
 }
 
 /// The calendar index as positions into the source arrays, with the month
@@ -142,6 +143,7 @@ private struct HistoryCalendarIndexLayout {
     let transportIndicesByDay: [Date: [Int]]
     let locationLabelsByDay: [Date: [String]]
     let historyYears: [(year: Int, date: Date)]
+    let months: [Date]
 }
 
 private enum HistoryCalendarIndexBuilder {
@@ -185,7 +187,10 @@ private enum HistoryCalendarIndexBuilder {
             footprintIndicesByDay: footprintIndices,
             transportIndicesByDay: transportIndices,
             locationLabelsByDay: locationLabels(footprintIndicesByDay: footprintIndices, footprints: source.footprints, calendar: calendar),
-            historyYears: Self.historyYears(source.footprints.map(\.startTime), calendar: calendar)
+            historyYears: Self.historyYears(Array(footprintIndices.keys), calendar: calendar),
+            months: Set(footprintIndices.keys.compactMap {
+                calendar.date(from: calendar.dateComponents([.year, .month], from: $0))
+            }).sorted()
         )
     }
 
@@ -503,8 +508,7 @@ struct HistoryListView: View {
                     locationLabelsByDay: locationLabelsByDay,
                     allActivityTypes: allActivityTypes,
                     targetDate: selectedDate,
-                    earliestDate: earliestHistoryDate,
-                    latestDate: latestHistoryDate,
+                    months: historyMonths,
                     hasScrolled: $hasScrolledMonth,
                     showingRawPointsDate: $showingRawPointsDate,
                     onInitialPositioned: {
@@ -630,16 +634,6 @@ struct HistoryListView: View {
         }
     }
     
-    private var earliestHistoryDate: Date {
-        allFootprints.last?.startTime ?? Calendar.current.startOfDay(for: Date())
-    }
-
-    private var latestHistoryDate: Date {
-        let today = Calendar.current.startOfDay(for: Date())
-        let footprintDate = allFootprints.first?.startTime
-        return [today, footprintDate].compactMap { $0 }.max() ?? today
-    }
-    
     private var shouldShowYearJump: Bool {
         viewMode == .month
     }
@@ -661,6 +655,7 @@ struct HistoryListView: View {
     @State private var transportsByDay: [Date: [TransportRecord]] = [:]
     @State private var locationLabelsByDay: [Date: [String]] = [:]
     @State private var historyYears: [(year: Int, date: Date)] = []
+    @State private var historyMonths: [Date] = []
 
     private var calendarIndexSource: HistoryCalendarIndexSource {
         HistoryCalendarIndexSource(
@@ -708,7 +703,8 @@ struct HistoryListView: View {
             footprintsByDay: layout.footprintIndicesByDay.mapValues { $0.map { footprints[$0] } },
             transportsByDay: layout.transportIndicesByDay.mapValues { $0.map { transports[$0] } },
             locationLabelsByDay: layout.locationLabelsByDay,
-            historyYears: layout.historyYears
+            historyYears: layout.historyYears,
+            months: layout.months
         )
         applyCalendarIndex(index)
         HistoryCalendarIndexCache.shared.store(index, for: source)
@@ -723,6 +719,7 @@ struct HistoryListView: View {
         transportsByDay = index.transportsByDay
         locationLabelsByDay = index.locationLabelsByDay
         historyYears = index.historyYears
+        historyMonths = index.months
     }
 
     private func prepareCalendarIndex() {
@@ -874,8 +871,7 @@ struct HistoryMonthView: View {
     let locationLabelsByDay: [Date: [String]]
     let allActivityTypes: [ActivityType]
     let targetDate: Date
-    let earliestDate: Date
-    let latestDate: Date
+    let months: [Date]
     @Binding var hasScrolled: Bool
     @Binding var showingRawPointsDate: IdentifiableDate?
     let onInitialPositioned: () -> Void
@@ -883,37 +879,15 @@ struct HistoryMonthView: View {
     
     @State private var rawPointsDialogDate: IdentifiableDate?
     
-    var monthsCount: Int {
-        let calendar = Calendar.current
-        let latestMonth = latestDate.startOfMonth ?? latestDate
-        let startOfEarliestMonth = earliestDate.startOfMonth ?? earliestDate
-        return max(0, calendar.dateComponents([.month], from: startOfEarliestMonth, to: latestMonth).month ?? 0)
-    }
-    
-    var months: [Date] {
-        let calendar = Calendar.current
-        let startOfEarliestMonth = earliestDate.startOfMonth ?? earliestDate
-        return (0...monthsCount).compactMap { calendar.date(byAdding: .month, value: $0, to: startOfEarliestMonth) }
+    private struct ScrollTargetKey: Equatable {
+        let date: Date
+        let months: [Date]
     }
 
-    private var scrollTargetKey: String {
-        let earliestMonthID = (earliestDate.startOfMonth ?? earliestDate).dayID
-        return targetDate.dayID + "-" + earliestMonthID + "-" + String(monthsCount)
+    private var scrollTargetKey: ScrollTargetKey {
+        ScrollTargetKey(date: targetDate, months: months)
     }
 
-    private var targetScrollAnchor: UnitPoint {
-        let calendar = Calendar.current
-        let latestMonth = latestDate.startOfMonth ?? latestDate
-
-        // Centering an item in the final month asks the scroll view to create
-        // space below its real content. It looks centred initially, then snaps
-        // back as soon as a user starts dragging. Bottom alignment is clamped
-        // to the real content edge and keeps the initial position physical.
-        return calendar.isDate(targetDate, equalTo: latestMonth, toGranularity: .month)
-            ? .bottom
-            : .center
-    }
-    
     var body: some View {
         ScrollViewReader { proxy in
             ZStack {
@@ -946,14 +920,29 @@ struct HistoryMonthView: View {
     }
     
     private func scrollToTarget(proxy: ScrollViewProxy) async {
-        guard let startOfMonth = targetDate.startOfMonth else { return }
-        guard months.contains(where: { Calendar.current.isDate($0, equalTo: targetDate, toGranularity: .month) }) else { return }
-
+        let availableMonths = months
+        let requestedDate = targetDate
+        let calendar = Calendar.current
+        let resolvedDate = await Task.detached(priority: .userInitiated) { () -> Date? in
+            guard !availableMonths.isEmpty else { return nil }
+            if availableMonths.contains(where: { calendar.isDate($0, equalTo: requestedDate, toGranularity: .month) }) {
+                return requestedDate
+            }
+            return availableMonths.min {
+                abs($0.timeIntervalSince(requestedDate)) < abs($1.timeIntervalSince(requestedDate))
+            }
+        }.value
+        guard !Task.isCancelled, let resolvedDate,
+              let startOfMonth = resolvedDate.startOfMonth else { return }
+        // Keep final-month positioning within the real content bounds.
+        let anchor: UnitPoint = startOfMonth == months.last ? .bottom : .center
         proxy.scrollTo("month-" + startOfMonth.dayID, anchor: .top)
         try? await Task.sleep(nanoseconds: 80_000_000)
-        proxy.scrollTo("day-" + targetDate.dayID, anchor: targetScrollAnchor)
+        guard !Task.isCancelled else { return }
+        proxy.scrollTo("day-" + resolvedDate.dayID, anchor: anchor)
         try? await Task.sleep(nanoseconds: 80_000_000)
-        proxy.scrollTo("day-" + targetDate.dayID, anchor: targetScrollAnchor)
+        guard !Task.isCancelled else { return }
+        proxy.scrollTo("day-" + resolvedDate.dayID, anchor: anchor)
         hasScrolled = true
     }
 

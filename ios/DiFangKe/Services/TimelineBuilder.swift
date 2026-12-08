@@ -1028,12 +1028,18 @@ class TimelineBuilder {
         let merged = mergeTransports(transports)
         
         // 最终过滤：等所有短小的交通记录尽可能合并成大段后，再把由于信号漂移产生的，且无法被融合的独立“毛刺”交通彻底剔除
-        return merged.filter { t in
-            t.distance >= AppConfig.shared.transportMinDistanceThreshold
-                && t.duration >= AppConfig.shared.transportMinDurationThreshold
-        }
+        return merged.filter { meetsTransportMinimums(distance: $0.distance, duration: $0.duration) }
     }
-    
+
+    static func meetsTransportMinimums(distance: Double, duration: TimeInterval) -> Bool {
+        distance >= AppConfig.shared.transportMinDistanceThreshold &&
+            duration >= AppConfig.shared.transportMinDurationThreshold
+    }
+
+    static func meetsTransportSpan(_ diameter: Double) -> Bool {
+        diameter >= AppConfig.shared.transportMinDistanceThreshold
+    }
+
     private static func isSignificantTypeChange(from t1: TransportType, to t2: TransportType) -> Bool {
         func category(of type: TransportType) -> Int {
             switch type {
@@ -1095,7 +1101,7 @@ class TimelineBuilder {
         if duration < 60 && kmh < 3 { return nil } // 保持原有的极短距离高速过滤
         
         let maxDiameter = calculateMaxDiameter(points)
-        guard maxDiameter >= AppConfig.shared.transportMinDistanceThreshold else { return nil }
+        guard meetsTransportSpan(maxDiameter) else { return nil }
         
         // 如果虽然时间超过几分钟，但位移还是极小（小于 15 米），大概率是 GPS 抖动
         if distance < 15 { return nil }
@@ -1366,6 +1372,58 @@ struct CodableCoordinate: Codable {
         self.timestamp = timestamp
         self.isSyntheticPadding = isSyntheticPadding
         self.isStableStayBoundary = isStableStayBoundary
+    }
+
+    func withTimestamp(_ timestamp: Date) -> CodableCoordinate {
+        CodableCoordinate(
+            lat: lat, lon: lon, timestamp: timestamp,
+            isSyntheticPadding: isSyntheticPadding,
+            isStableStayBoundary: isStableStayBoundary
+        )
+    }
+}
+
+/// Shared by the app and Widget timeline readers. Dashboard presentation and
+/// weather fields are deliberately not required to decode an archived route.
+enum DashboardRouteArchive {
+    private struct Route: Decodable {
+        let start, end: Date
+        let points: [CodableCoordinate]
+    }
+
+    nonisolated static func directory() throws -> URL {
+        let base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        let url = base.appendingPathComponent("DashboardSummaries/v1", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    nonisolated static func matches(start: Date, end: Date) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(at: directory(), includingPropertiesForKeys: nil).filter { url in
+            let parts = url.lastPathComponent.split(separator: "_")
+            guard parts.count == 3, let first = Double(parts[0]), let last = Double(parts[1]) else { return false }
+            return first < end.timeIntervalSince1970 && last > start.timeIntervalSince1970
+        }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    // Call from the existing background timeline/archive loading paths.
+    nonisolated static func routePoints(start: Date, end: Date) -> [CodableCoordinate] {
+        var points: [CodableCoordinate] = []
+        for url in (try? matches(start: start, end: end)) ?? [] {
+            guard let data = try? Data(contentsOf: url),
+                  let record = try? JSONDecoder().decode(Route.self, from: data) else { continue }
+            for (index, original) in record.points.enumerated() {
+                var point = original
+                // Only interpolate a complete legacy trip, so estimated times
+                // cannot assign its points to another leg.
+                if point.timestamp == nil, record.start >= start, record.end <= end {
+                    let fraction = Double(index) / Double(max(1, record.points.count - 1))
+                    point = point.withTimestamp(record.start.addingTimeInterval(record.end.timeIntervalSince(record.start) * fraction))
+                }
+                if let time = point.timestamp, time >= start, time <= end { points.append(point) }
+            }
+        }
+        return points
     }
 }
 
@@ -4531,7 +4589,24 @@ extension PersistentTimelineBuilder {
             let boundedEnd = min(max(tp.endTime, boundedStart), endOfDay)
             var pts: [CLLocationCoordinate2D] = []
             var pathPoints: [TransportPathPoint] = []
-            if let decoded = try? JSONDecoder().decode([CodableCoordinate].self, from: tp.pointsData) {
+            do {
+                var decoded = (try? JSONDecoder().decode([CodableCoordinate].self, from: tp.pointsData)) ?? []
+                let extra = DashboardRouteArchive.routePoints(start: tp.startTime, end: tp.endTime).filter { point in
+                    guard let time = point.timestamp else { return false }
+                    return time >= boundedStart && time <= boundedEnd
+                }
+                if !extra.isEmpty {
+                    // Order untimed legacy transport vertices along their original interval.
+                    for index in decoded.indices where decoded[index].timestamp == nil {
+                        let fraction = Double(index) / Double(max(1, decoded.count - 1))
+                        decoded[index] = decoded[index].withTimestamp(tp.startTime.addingTimeInterval(tp.endTime.timeIntervalSince(tp.startTime) * fraction))
+                    }
+                    var byTime: [Date: CodableCoordinate] = [:]
+                    for point in decoded + extra {
+                        if let time = point.timestamp { byTime[time] = point }
+                    }
+                    decoded = byTime.sorted { $0.key < $1.key }.map(\.value)
+                }
                 let boundedPoints = decoded.filter { point in
                     guard let timestamp = point.timestamp else { return true }
                     return timestamp >= boundedStart && timestamp <= boundedEnd
