@@ -1156,6 +1156,7 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
     
     var isTracking: Bool = false
     var lastUpdateTime: Date?
+    @ObservationIgnored var dashboardRecordingStart: Date?
     let acceptedLocationUpdates = CurrentValueSubject<(raw: CLLocation, mapped: CLLocation)?, Never>(nil)
     var lastLocation: CLLocation? {
         didSet { refreshMatchedPlace() }
@@ -2489,6 +2490,8 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
                 $0.startTime < endOfDay && $0.endTime > startOfDay && $0.statusRaw != "ignored"
             })
             let allDayTransports = (try? context.fetch(tpDesc)) ?? []
+            let rawPoints = RawLocationStore.shared.loadAllDevicesLocations(for: startOfDay)
+
 
             var i = 0
             while i < workingSorted.count - 1 {
@@ -2534,6 +2537,10 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
                 }
 
                 if timeGap <= mergeTime && dist <= mergeDist {
+                    guard !TimelineBuilder.hasRawMovementBetween(base, next, points: rawPoints) else {
+                        i += 1
+                        continue
+                    }
                     // 合并：取最早 start、最晚 end
                     base.startTime = min(base.startTime, next.startTime)
                     base.endTime = max(base.endTime, next.endTime)
@@ -3088,11 +3095,16 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
             return distance < AppConfig.shared.rawStationaryExactDuplicateDistance
                 || (!isMovingBySensor && distance < AppConfig.shared.rawStationaryDuplicateDistance)
         }()
-        let shouldSaveRawLocation = !isRedundantConfirmedStationaryFix
+        // Dashboard fixes use the normal raw-store writer, including its timeline refresh.
+        let isDashboardSample = dashboardRecordingStart.map { start in
+            location.timestamp >= start && rawTimestampDelta > 0
+                && location.horizontalAccuracy <= AppConfig.shared.maxGPSAccuracyFilter
+        } ?? false
+        let shouldSaveRawLocation = isDashboardSample || (!isRedundantConfirmedStationaryFix
             && !isRedundantStationaryFix && (lastRawLocationSaveTimestamp == .distantPast
             || rawTimestampDelta >= rawLocationMinimumSaveInterval
             || isDelayedBatchSample
-            || hasPromptLowPowerDepartureEvidence)
+            || hasPromptLowPowerDepartureEvidence))
         if shouldSaveRawLocation {
             // 保持最新时间戳作为前向节流的水位线，避免一个迟到样本倒退水位后，
             // 让后续实时回调全部绕过五秒节流。
@@ -3123,6 +3135,27 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
         let preferredID = RawLocationStore.shared.preferredRecordingDeviceID()
         let isPrimary = preferredID.isEmpty || preferredID == RawLocationStore.shared.currentDeviceIdentifier
         
+        // Settlement and the live state must use the same departure decision.
+        // Otherwise a single outlier can persist a closed footprint while the
+        // live stay is still waiting for its second confirming fix.
+        let departureAnchor = potentialStopStartLocation
+        let isSameDeparturePlace: Bool
+        if let departureAnchor {
+            let startPlace = matchedPlaceForStopAnchor(departureAnchor)
+            let currentPlace = matchedPlaceFor(coordinate: location.coordinate)
+            isSameDeparturePlace = startPlace != nil && startPlace?.placeID == currentPlace?.placeID
+        } else {
+            isSameDeparturePlace = false
+        }
+        let hasConfirmedStayDeparture = departureAnchor.map {
+            Self.hasConfirmedDeparture(
+                from: $0, to: location, isSamePlace: isSameDeparturePlace,
+                isMovingBySensor: isMovingBySensor,
+                previousCandidate: pendingDepartureLocation,
+                now: location.timestamp
+            )
+        } ?? false
+
         if isPrimary, shouldSaveRawLocation, !isDelayedBatchSample {
             // 2. 更新内存数据并处理足迹分析
             self.updateTodayTotalPoints()
@@ -3133,7 +3166,8 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
                 $0.timestamp > (self.lastProcessedTimestamp ?? .distantPast) &&
                 $0.timestamp < location.timestamp
             }
-            if let candidate = self.footprintProcessor.processNewLocation(location, queue: &unclassifiedQueue) {
+            if (departureAnchor == nil || hasConfirmedStayDeparture),
+               let candidate = self.footprintProcessor.processNewLocation(location, queue: &unclassifiedQueue) {
                 self.handleNewCandidateFootprint(candidate)
             }
             self.trackingPoints.append(location)
@@ -3145,21 +3179,8 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
         if isPrimary, !isDelayedBatchSample {
             // 3. 更新当前停留状态用于 UI 显示
             if let startLoc = potentialStopStartLocation {
-                // 改进：增加地点粘性。如果当前位置依然匹配到与起始点相同的“重要地点”，则不应判定为离开并重置停留时间。
-                let startPlace = matchedPlaceForStopAnchor(startLoc)
-                let currentPlace = matchedPlaceFor(coordinate: location.coordinate)
-                
-                // 判定是否离开：
-                // A: 如果有匹配地点，且地点 ID 变了，判定为离开
-                // B: 如果没有匹配地点，且位移超过 150m，且精度尚可，判定为离开（放宽到 150m 减少因室内飘移导致的停留时刻重置）
-                let isSamePlace = (startPlace != nil && startPlace?.placeID == currentPlace?.placeID)
-                if Self.hasConfirmedDeparture(
-                    from: startLoc,
-                    to: location,
-                    isSamePlace: isSamePlace,
-                    isMovingBySensor: isMovingBySensor,
-                    previousCandidate: pendingDepartureLocation
-                ) {
+                let isSamePlace = isSameDeparturePlace
+                if hasConfirmedStayDeparture {
                     transitionToMovingAfterConfirmedDeparture(
                         source: "location",
                         shouldRequestLiveActivityRecovery: isFreshLocation
@@ -3273,14 +3294,8 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
         // 清空停留。运动传感器只负责唤醒 GPS；普通速度的离开必须有第二个持续向外的点。
         let stayDuration = now.timeIntervalSince(startLoc.timestamp)
         if stayDuration > AppConfig.shared.departureLongStayDuration {
-            let driftResistantThreshold = max(
-                AppConfig.shared.departureDriftResistantFloor,
-                location.horizontalAccuracy * AppConfig.shared.departureDriftResistantRatio
-            )
-            if distance > driftResistantThreshold {
-                return true
-            }
-
+            // A large indoor jump is still only one fix. Distance may wake
+            // high-accuracy tracking, but must never bypass confirmation.
             guard let previousCandidate,
                   isPlausibleDepartureCandidate(
                     from: startLoc, to: previousCandidate, isSamePlace: false
@@ -3933,9 +3948,25 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
         let activeContext = context ?? self.modelContext
         guard let context = activeContext else { return }
 
-        // 硬约束：单条足迹不能跨天，限制在 startOfDay...nextDay(0:00) 内。
+        // Persist every calendar-day segment before advancing ingestion for
+        // the original candidate. Clipping only the first day used to discard
+        // everything after midnight while marking that interval processed.
         let boundedDayStart = Calendar.current.startOfDay(for: candidate.startTime)
-        let boundedDayEnd = boundedDayStart.addingTimeInterval(86400)
+        guard let boundedDayEnd = Calendar.current.date(byAdding: .day, value: 1, to: boundedDayStart) else { return }
+        if candidate.endTime > boundedDayEnd {
+            for interval in PersistentTimelineBuilder.calendarDayIntervals(
+                start: candidate.startTime, end: candidate.endTime
+            ) {
+                handleNewCandidateFootprint(CandidateFootprint(
+                    startTime: interval.start, endTime: interval.end,
+                    centerCoordinate: candidate.centerCoordinate,
+                    duration: interval.end.timeIntervalSince(interval.start),
+                    rawLocations: candidate.rawLocations
+                ), isHistorical: true, context: context)
+            }
+            finishCandidateFootprint(candidate, isHistorical: isHistorical, context: context)
+            return
+        }
         let boundedStart = max(candidate.startTime, boundedDayStart)
         let boundedEnd = min(max(candidate.endTime, boundedStart), boundedDayEnd)
         guard boundedEnd > boundedStart else { return }

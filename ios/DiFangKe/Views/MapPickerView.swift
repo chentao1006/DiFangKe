@@ -370,6 +370,7 @@ actor OpenStreetMapGeocoder {
     private var searchCache: [String: [SearchResult]] = [:]
     private var internationalHierarchyCache: [String: Result] = [:]
     private var pointsOfInterestCache: [String: [PlaceSearchResult]] = [:]
+    private var popularPlacesCache: [String: [PlaceSearchResult]] = [:]
     private var nextRequestDate = Date.distantPast
 
     func lookup(coordinate: CLLocationCoordinate2D, language: String = "zh-CN") async -> Result? {
@@ -481,10 +482,10 @@ actor OpenStreetMapGeocoder {
         }
     }
 
-    func search(query: String, countryCode: String = "", near coordinate: CLLocationCoordinate2D? = nil, radius: Double? = nil) async -> [SearchResult] {
+    func search(query: String, countryCode: String = "", near coordinate: CLLocationCoordinate2D? = nil, radius: Double? = nil, bounded: Bool = true) async -> [SearchResult] {
         let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedQuery.isEmpty else { return [] }
-        let cacheKey = "\(countryCode.uppercased())|\(normalizedQuery)|\(coordinate?.latitude.description ?? "")|\(coordinate?.longitude.description ?? "")|\(radius?.description ?? "")"
+        let cacheKey = "\(countryCode.uppercased())|\(normalizedQuery)|\(coordinate?.latitude.description ?? "")|\(coordinate?.longitude.description ?? "")|\(radius?.description ?? "")|\(bounded)"
         if let cached = searchCache[cacheKey] { return cached }
 
         await waitForRequestSlot()
@@ -502,7 +503,7 @@ actor OpenStreetMapGeocoder {
             components.queryItems?.append(URLQueryItem(name: "countrycodes", value: countryCode.lowercased()))
         }
         if let coordinate, let radius {
-            components.queryItems?.append(contentsOf: boundedQueryItems(near: coordinate, radius: radius))
+            components.queryItems?.append(contentsOf: boundedQueryItems(near: coordinate, radius: radius, bounded: bounded))
         }
         guard let url = components.url else { return [] }
 
@@ -529,6 +530,42 @@ actor OpenStreetMapGeocoder {
         } catch {
             return []
         }
+    }
+
+    /// Keep successful suggestions across sheet/view-model lifetimes, for both providers.
+    func popularPlaces(in scope: PlaceSearchScope) async throws -> [PlaceSearchResult] {
+        let config = AppConfig.shared
+        let radius = config.tripPopularPlacesRadiusKm * 1000
+        let limit = config.tripPopularPlacesLimit
+        let categories = config.tripPopularAppleCategories
+        guard let center = scope.coordinate else { throw URLError(.badURL) }
+        let key = "\(scope.countryCode)|\(scope.cityName)|\(center.latitude)|\(center.longitude)|\(radius)|\(limit)|\(categories.joined(separator: ","))|\(config.tripPopularOSMCategoryQuery)"
+        if let cached = popularPlacesCache[key] { return cached }
+        let request = MKLocalPointsOfInterestRequest(center: center, radius: radius)
+        request.pointOfInterestFilter = MKPointOfInterestFilter(including: categories.map { MKPointOfInterestCategory(rawValue: $0) })
+        let response = try? await MKLocalSearch(request: request).start()
+        try Task.checkCancellation()
+        let origin = CLLocation(latitude: center.latitude, longitude: center.longitude)
+        let apple = (response?.mapItems ?? []).filter { item in
+            let country = item.placemark.isoCountryCode
+            return (country == nil || scope.countryCode.isEmpty || country?.caseInsensitiveCompare(scope.countryCode) == .orderedSame)
+                && origin.distance(from: CLLocation(latitude: item.placemark.coordinate.latitude, longitude: item.placemark.coordinate.longitude)) <= radius
+        }.map { PlaceSearchResult(name: $0.name ?? "", address: $0.placemark.title ?? "", coordinate: $0.placemark.coordinate) }
+        let results: [PlaceSearchResult]
+        if !apple.isEmpty {
+            results = Array(apple.prefix(limit))
+        } else {
+            results = Array(try await pointsOfInterest(near: center, radius: radius).prefix(limit))
+        }
+        try Task.checkCancellation()
+        if !results.isEmpty {
+            popularPlacesCache[key] = results
+            return results
+        }
+        // Another caller may have completed successfully while this request was waiting.
+        if let cached = popularPlacesCache[key] { return cached }
+        throw NSError(domain: "PlaceSearch", code: 0,
+                      userInfo: [NSLocalizedDescriptionKey: "暂时未获取到当前城市的地点，请重试或搜索地点名称。"])
     }
 
     /// Shared bounded category search for city suggestions and unnamed map taps.
@@ -578,7 +615,7 @@ actor OpenStreetMapGeocoder {
         return results
     }
 
-    private func boundedQueryItems(near coordinate: CLLocationCoordinate2D, radius: Double) -> [URLQueryItem] {
+    private func boundedQueryItems(near coordinate: CLLocationCoordinate2D, radius: Double, bounded: Bool = true) -> [URLQueryItem] {
         let region = MKCoordinateRegion(center: coordinate, latitudinalMeters: radius * 2, longitudinalMeters: radius * 2)
         let west = coordinate.longitude - region.span.longitudeDelta / 2
         let east = coordinate.longitude + region.span.longitudeDelta / 2
@@ -586,7 +623,7 @@ actor OpenStreetMapGeocoder {
         let south = coordinate.latitude - region.span.latitudeDelta / 2
         return [
             URLQueryItem(name: "viewbox", value: "\(west),\(north),\(east),\(south)"),
-            URLQueryItem(name: "bounded", value: "1")
+            URLQueryItem(name: "bounded", value: bounded ? "1" : "0")
         ]
     }
 

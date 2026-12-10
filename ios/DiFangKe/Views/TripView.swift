@@ -10546,7 +10546,7 @@ private struct TripPlaceSearchView: View {
             .overlay {
                 if search.isSearching && search.searchResults.isEmpty {
                     ProgressView(search.isShowingPopularPlaces ? "正在加载热门地点…" : "正在搜索…")
-                } else if let error = search.searchError {
+                } else if let error = search.searchError, search.searchResults.isEmpty {
                     ContentUnavailableView {
                         Label("热门地点加载失败", systemImage: "wifi.exclamationmark")
                     } description: {
@@ -12606,6 +12606,12 @@ extension TripEditorView {
             }
         }
 
+        // A replay must never silently become a partial itinerary.
+        guard outcome.unresolvedNames.isEmpty else {
+            outcome.errorMessage = "未能恢复「\(outcome.unresolvedNames.joined(separator: "」「"))」，本次未应用任何调整。"
+            return outcome
+        }
+
         // 2. Keep the itinerary as it is now, for undo or a failed save.
         let backup = makeAIBackup(dayIDs: allDayIDs)
 
@@ -12762,6 +12768,13 @@ extension TripEditorView {
         cities: [TripDayCity],
         items: [TripItem]
     ) async -> TripPlaceSelection? {
+        if let original = entry.restoredStop,
+           let latitude = original.latitude, let longitude = original.longitude {
+            return await TripPlaceSelection.resolve(PlaceSearchResult(
+                name: original.name, address: original.address ?? "",
+                coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+            ))
+        }
         let cityStem: (String) -> String = { name in
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.hasSuffix("市") ? String(trimmed.dropLast()) : trimmed

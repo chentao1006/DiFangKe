@@ -1056,7 +1056,7 @@ class TimelineBuilder {
     }
 
     /// 复制一个点的空间信息，并将时间锚到新时刻，用于“只取地点不取时间”的交通起点修正
-    private static func locationWithTimestamp(from point: CLLocation, timestamp: Date) -> CLLocation {
+    static func locationWithTimestamp(from point: CLLocation, timestamp: Date) -> CLLocation {
         CLLocation(
             coordinate: point.coordinate,
             altitude: point.altitude,
@@ -1277,6 +1277,14 @@ class TimelineBuilder {
     }
 
     /// 核心判断逻辑：判断两个足迹中间是否发生了可以被视为交通的位移
+    static func hasRawMovementBetween(_ first: Footprint, _ second: Footprint, points: [CLLocation]) -> Bool {
+        guard first.endTime < second.startTime else { return false }
+        let gapPoints = extractPoints(from: points, start: first.endTime, end: second.startTime)
+        return hasSignificantMovement(
+            between: convertToFootprintLite(first), and: convertToFootprintLite(second), points: gapPoints
+        )
+    }
+
     static func hasSignificantMovement(between f1: FootprintLite, and f2: FootprintLite, points: [CLLocation]) -> Bool {
         if points.isEmpty { return false }
         
@@ -1404,6 +1412,46 @@ enum DashboardRouteArchive {
             guard parts.count == 3, let first = Double(parts[0]), let last = Double(parts[1]) else { return false }
             return first < end.timeIntervalSince1970 && last > start.timeIntervalSince1970
         }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    nonisolated static func transportPoints(data: Data, start: Date, end: Date,
+                                            boundedStart: Date, boundedEnd: Date) -> [CodableCoordinate] {
+        var decoded = (try? JSONDecoder().decode([CodableCoordinate].self, from: data)) ?? []
+        let extra = DashboardRouteArchive.routePoints(start: start, end: end).filter { point in
+            guard let time = point.timestamp else { return false }
+            return time >= boundedStart && time <= boundedEnd
+        }
+        if !extra.isEmpty {
+            // Order untimed legacy transport vertices along their original interval.
+            for index in decoded.indices where decoded[index].timestamp == nil {
+                let fraction = Double(index) / Double(max(1, decoded.count - 1))
+                decoded[index] = decoded[index].withTimestamp(start.addingTimeInterval(end.timeIntervalSince(start) * fraction))
+            }
+            var byTime: [Date: CodableCoordinate] = [:]
+            for point in decoded + extra {
+                if let time = point.timestamp { byTime[time] = point }
+            }
+            decoded = byTime.sorted { $0.key < $1.key }.map(\.value)
+        }
+        return clippedTransportPoints(decoded, start: start, end: end,
+                                      boundedStart: boundedStart, boundedEnd: boundedEnd)
+    }
+
+    /// Synthetic stay anchors describe the missing route outside the observed
+    /// trip interval. Retain them on the day containing that trip boundary;
+    /// only observed samples and boundaries clipped by another day are removed.
+    nonisolated static func clippedTransportPoints(
+        _ points: [CodableCoordinate], start: Date, end: Date,
+        boundedStart: Date, boundedEnd: Date
+    ) -> [CodableCoordinate] {
+        points.filter { point in
+            guard let timestamp = point.timestamp else { return true }
+            if point.isSyntheticPadding == true {
+                if timestamp < start && boundedStart == start { return true }
+                if timestamp > end && boundedEnd == end { return true }
+            }
+            return timestamp >= boundedStart && timestamp <= boundedEnd
+        }
     }
 
     // Call from the existing background timeline/archive loading paths.
@@ -2136,10 +2184,25 @@ class PersistentTimelineBuilder {
                 if point.horizontalAccuracy <= 0 || point.horizontalAccuracy > AppConfig.shared.habitAnalysisAccuracyThreshold { return false }
                 return true
             }
-            
-            if gapPoints.count >= 2 {
+            var sortedGapPoints = gapPoints.sorted(by: { $0.timestamp < $1.timestamp })
+
+            // 定位中断时当天开头可能只剩零星几个静止点（例如凌晨只有一个点，
+            // 下一次有点位已是出发时刻）。当天第一段交通之前的这段时间显然是
+            // 出发前停留：以第一个点的位置补一个“出发时刻”边界点，让停留照常经
+            // processPoints 生成并延续到交通开始。只用于当天开头的缺口：日中
+            // 两段记录之间的缺口补出停留后，会被延长逻辑并入前面的停留并连带
+            // 改写已有交通。
+            if gap.start == startOfDay,
+               let first = sortedGapPoints.first,
+               allTps.contains(where: { $0.startTime == gap.end }),
+               sortedGapPoints.allSatisfy({ $0.distance(from: first) < AppConfig.shared.stayDistanceThreshold }),
+               let last = sortedGapPoints.last, last.timestamp < gap.end {
+                sortedGapPoints.append(TimelineBuilder.locationWithTimestamp(from: first, timestamp: gap.end))
+            }
+
+            if sortedGapPoints.count >= 2 {
                 await processPoints(
-                    points: gapPoints.sorted(by: { $0.timestamp < $1.timestamp }),
+                    points: sortedGapPoints,
                     date: date,
                     context: context,
                     preferredAuto: preferredAuto,
@@ -3057,7 +3120,7 @@ class PersistentTimelineBuilder {
 
 
     
-    private static func mergeConsecutiveFootprints(for date: Date, in context: ModelContext, allRawPoints: [CLLocation], threshold: Double = 200) async {
+    static func mergeConsecutiveFootprints(for date: Date, in context: ModelContext, allRawPoints: [CLLocation], threshold: Double = 200) async {
         let calendar = Calendar.current
         let startOfDay = calendar.startOfDay(for: date)
         let endOfDay = calendar.date(byAdding: .day, value: 1, to: startOfDay)!
@@ -3123,20 +3186,13 @@ class PersistentTimelineBuilder {
             }
 
             if dist < mergeThreshold && gap < mergeGapLimit {
-                // 核心修复：使用传入的原始点位检查是否有交通位移 (使用 Lite 转换进行更精细判定)
-                let gapPoints = TimelineBuilder.extractPoints(from: allRawPoints, start: current.endTime, end: next.startTime)
-                let currentLite = TimelineBuilder.convertToFootprintLite(current)
-                let nextLite = TimelineBuilder.convertToFootprintLite(next)
-                
-                // 如果两个足迹极其接近（小于 mergeThreshold，当前为 150m），我们认为它们是同一个地点的连续停留。
-                // 此时忽略 hasSignificantMovement 检查，防止因短暂的 GPS 漂移导致同一个地点被切分成两半。
-                let isEffectivelySameLocation = dist < mergeThreshold
-                
-                if !isEffectivelySameLocation && !gapPoints.isEmpty && TimelineBuilder.hasSignificantMovement(between: currentLite, and: nextLite, points: gapPoints) {
+                // Returning to the same place does not erase the journey in
+                // between. Apply the shared raw-evidence check before merging.
+                if TimelineBuilder.hasRawMovementBetween(current, next, points: allRawPoints) {
                     i += 1
                     continue
                 }
-                
+
                 // 如果两个都有照片且地点稍有不同，建议保留独立性，除非距离极近
                 let bothHavePhotos = !current.photoAssetIDs.isEmpty && !next.photoAssetIDs.isEmpty
                 if bothHavePhotos && dist > AppConfig.shared.stayDistanceThreshold {
@@ -3283,6 +3339,15 @@ class PersistentTimelineBuilder {
         return nil
     }
 
+    /// A spatial cluster can begin while approaching a stop. Its first fix
+    /// must no longer report movement before it may define the stay boundary.
+    /// Unknown speed retains the existing spatial/duration fallback.
+    static func isConfirmedStayCluster(_ points: [CLLocation]) -> Bool {
+        guard let first = points.first, let last = points.last else { return false }
+        return first.speed <= AppConfig.shared.stationaryDwellSpeed
+            && last.timestamp.timeIntervalSince(first.timestamp) >= AppConfig.shared.stayDurationThreshold
+    }
+
     private static func processPoints(
         points: [CLLocation],
         date: Date,
@@ -3369,9 +3434,7 @@ class PersistentTimelineBuilder {
                 }
             }
             
-            let duration = clusterPoints.last!.timestamp.timeIntervalSince(clusterPoints.first!.timestamp)
-            
-            if duration >= AppConfig.shared.stayDurationThreshold {
+            if isConfirmedStayCluster(clusterPoints) {
                 let split = departureTailSplitIndex(
                     points: points,
                     clusterStartIndex: i,
@@ -3457,6 +3520,7 @@ class PersistentTimelineBuilder {
                 if let existing = latestMergeableFootprint(endingBefore: fp.endTime, startOfDay: startOfDay, context: context),
                    existing.status != .manual,
                    !hasTransportOverlap(between: existing.endTime, and: fp.startTime, startOfDay: startOfDay, context: context),
+                   !TimelineBuilder.hasRawMovementBetween(existing, fp, points: points),
                    shouldExtendExistingFootprint(existing, with: candidate, matchedPlace: matchedPlace) {
                     existing.endTime = max(existing.endTime, fp.endTime)
                     existing.date = Calendar.current.startOfDay(for: existing.startTime)
@@ -3491,8 +3555,10 @@ class PersistentTimelineBuilder {
             } else {
                 // i 及其后续一小段不足以构成停留，那么从 i 到下一个停留起始点之间就是交通
                 // 寻找下一个能构成停留的起始点 k
-                var k = j
-                var transportPoints: [CLLocation] = [points[i]]
+                // Scan from i: a long spatial cluster may still begin with
+                // moving arrival points. Do not skip those samples via j.
+                var k = i
+                var transportPoints: [CLLocation] = []
                 var nextStableCluster: [CLLocation] = []
                 
                 while k < points.count {
@@ -3506,8 +3572,11 @@ class PersistentTimelineBuilder {
                         } else { break }
                     }
                     
-                    if subCluster.last!.timestamp.timeIntervalSince(subCluster.first!.timestamp) >= AppConfig.shared.stayDurationThreshold {
-                        // 发现下一个停留点簇了！k 是停留的开始，那么从 i 到 k 就是交通
+                    if isConfirmedStayCluster(subCluster) {
+                        // The arrival fix closes the trip and starts the stay.
+                        // Include it before duration/span admission, so the last
+                        // sample interval is not lost at the five-minute gate.
+                        transportPoints.append(points[k])
                         nextStableCluster = subCluster
                         break
                     } else {
@@ -3517,7 +3586,17 @@ class PersistentTimelineBuilder {
                     }
                 }
                 
-                let transportObservation = transportObservationAfterDormantGap(transportPoints)
+                // After a completed stay, the silence before the first moving
+                // fix still belongs to departure inference. Preserve that last
+                // observation as input to the existing bounded backfill; it
+                // will be trimmed from the observed route by the same helper.
+                var observationPoints = transportPoints
+                if lastFp != nil, i > 0,
+                   points[i].timestamp.timeIntervalSince(points[i - 1].timestamp)
+                    > AppConfig.shared.transportGapBreakThreshold {
+                    observationPoints.insert(points[i - 1], at: 0)
+                }
+                let transportObservation = transportObservationAfterDormantGap(observationPoints)
                 transportPoints = transportObservation.points
                 if transportPoints.count >= 2 {
                     let tStart = i == 0 ? (initialDepartureTime ?? transportObservation.inferredStartTime)
@@ -3568,10 +3647,6 @@ class PersistentTimelineBuilder {
                         if startName == "起点" {
                             startName = last.address ?? "起点"
                         }
-                    }
-                    if k < points.count {
-                        // Include the first point of the next cluster to complete the path
-                        augmentedPoints.append(points[k])
                     }
                     if !nextStableCluster.isEmpty {
                         let center = FootprintProcessor.shared.calculateCenter(nextStableCluster)
@@ -4590,27 +4665,8 @@ extension PersistentTimelineBuilder {
             var pts: [CLLocationCoordinate2D] = []
             var pathPoints: [TransportPathPoint] = []
             do {
-                var decoded = (try? JSONDecoder().decode([CodableCoordinate].self, from: tp.pointsData)) ?? []
-                let extra = DashboardRouteArchive.routePoints(start: tp.startTime, end: tp.endTime).filter { point in
-                    guard let time = point.timestamp else { return false }
-                    return time >= boundedStart && time <= boundedEnd
-                }
-                if !extra.isEmpty {
-                    // Order untimed legacy transport vertices along their original interval.
-                    for index in decoded.indices where decoded[index].timestamp == nil {
-                        let fraction = Double(index) / Double(max(1, decoded.count - 1))
-                        decoded[index] = decoded[index].withTimestamp(tp.startTime.addingTimeInterval(tp.endTime.timeIntervalSince(tp.startTime) * fraction))
-                    }
-                    var byTime: [Date: CodableCoordinate] = [:]
-                    for point in decoded + extra {
-                        if let time = point.timestamp { byTime[time] = point }
-                    }
-                    decoded = byTime.sorted { $0.key < $1.key }.map(\.value)
-                }
-                let boundedPoints = decoded.filter { point in
-                    guard let timestamp = point.timestamp else { return true }
-                    return timestamp >= boundedStart && timestamp <= boundedEnd
-                }
+                let boundedPoints = DashboardRouteArchive.transportPoints(data: tp.pointsData, start: tp.startTime, end: tp.endTime,
+                    boundedStart: boundedStart, boundedEnd: boundedEnd)
                 pts = boundedPoints.map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
                 pathPoints = boundedPoints.map {
                     TransportPathPoint(
@@ -4674,6 +4730,23 @@ extension PersistentTimelineBuilder {
         return didChange
     }
 
+    /// Shared by live ingestion and normalization of already persisted stays.
+    static func calendarDayIntervals(
+        start: Date, end: Date, calendar: Calendar = .current
+    ) -> [(start: Date, end: Date)] {
+        var intervals: [(start: Date, end: Date)] = []
+        var cursor = start
+        while cursor < end {
+            guard let nextDay = calendar.date(byAdding: .day, value: 1,
+                                               to: calendar.startOfDay(for: cursor)) else { break }
+            let segmentEnd = min(end, nextDay)
+            guard segmentEnd > cursor else { break }
+            intervals.append((start: cursor, end: segmentEnd))
+            cursor = segmentEnd
+        }
+        return intervals
+    }
+
     private static func splitCrossDayFootprint(_ footprint: Footprint, calendar: Calendar, context: ModelContext) {
         let originalStart = footprint.startTime
         let originalEnd = footprint.endTime
@@ -4695,14 +4768,12 @@ extension PersistentTimelineBuilder {
             }
         }
         
-        var segmentStart = originalStart
         var segmentIndex = 0
 
-        while segmentStart < originalEnd {
+        for interval in calendarDayIntervals(start: originalStart, end: originalEnd, calendar: calendar) {
+            let segmentStart = interval.start
+            let segmentEnd = interval.end
             let segmentDay = calendar.startOfDay(for: segmentStart)
-            guard let nextDay = calendar.date(byAdding: .day, value: 1, to: segmentDay) else { break }
-            let segmentEnd = min(originalEnd, nextDay)
-            guard segmentEnd > segmentStart else { break }
 
             let segmentLocations = proportionalLocations(
                 from: originalLocations,
@@ -4760,7 +4831,6 @@ extension PersistentTimelineBuilder {
             }
 
             segmentIndex += 1
-            segmentStart = segmentEnd
         }
     }
 

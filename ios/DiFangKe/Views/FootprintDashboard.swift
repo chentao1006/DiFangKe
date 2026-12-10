@@ -34,6 +34,8 @@ private struct DashboardMeter {
     var hasCourse = false
     var timestamps: [Date] = []
     var coordinates: [CLLocationCoordinate2D] = []
+    private var completedRouteLines: [BrowseRouteBatch.Line] = []
+    private var liveRouteTail: [CLLocationCoordinate2D] = []
     private var previousSpeedSample: (speed: Double, time: Date)?
     var groundSpeed = 0.0
     var courseRadians = 0.0
@@ -99,10 +101,19 @@ private struct DashboardMeter {
                 previous = location
                 coordinates.append(mapped.coordinate)
                 timestamps.append(location.timestamp)
-            }
-            if coordinates.count >= 2 {
-                let line = MKPolyline(coordinates: coordinates, count: coordinates.count)
-                reading.routes = BrowseRouteBatch(lines: [.init(polyline: line, dashed: false)])
+                // Keep existing MapKit overlays alive when a fix extends the route.
+                if liveRouteTail.last.map({ $0.latitude != mapped.coordinate.latitude || $0.longitude != mapped.coordinate.longitude }) ?? true {
+                    liveRouteTail.append(mapped.coordinate)
+                    if liveRouteTail.count >= 2 {
+                        let line = BrowseRouteBatch.Line(polyline: MKPolyline(coordinates: liveRouteTail, count: liveRouteTail.count), dashed: false)
+                        reading.routes = BrowseRouteBatch(lines: completedRouteLines + [line])
+                        // Rendering batch size only. Share the endpoint for a continuous stroke.
+                        if liveRouteTail.count == 32 {
+                            completedRouteLines.append(line)
+                            liveRouteTail = [mapped.coordinate]
+                        }
+                    }
+                }
             }
             updateAltitude(location)
             hasCourse = location.course >= 0 && speed != 0
@@ -316,9 +327,13 @@ struct FootprintDashboard: View {
         } message: {
             Text("退出后将结束本次计时和速度统计。")
         }
-        .onAppear { updateIdleTimer(phase == .active) }
+        .onAppear {
+            locationManager.dashboardRecordingStart = start
+            updateIdleTimer(phase == .active)
+        }
         .onChange(of: phase) { _, phase in updateIdleTimer(phase == .active) }
         .onDisappear {
+            if locationManager.dashboardRecordingStart == start { locationManager.dashboardRecordingStart = nil }
             updateIdleTimer(false)
             resume?.cancel()
             samples.continuation.finish()

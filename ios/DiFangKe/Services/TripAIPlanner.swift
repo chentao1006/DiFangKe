@@ -58,7 +58,7 @@ struct TripAIItineraryRows: Sendable {
 /// editor's draft context on the main actor and everything derived from it
 /// (prompt, diff, preview) is computed off the main actor.
 struct TripAIItinerarySnapshot: Sendable {
-    struct Stop: Sendable {
+    struct Stop: Sendable, Codable, Equatable {
         let itemID: UUID
         let name: String
         let address: String?
@@ -164,6 +164,7 @@ struct TripAIChatMessage: Codable, Identifiable, Sendable, Equatable {
     var planJSON: String?
     /// Short stop references used in the itinerary the answer was based on.
     var stopRefs: [String: UUID]?
+    var stopSnapshots: [String: TripAIItinerarySnapshot.Stop]?
     var createdAt: Date
     var appliedAt: Date?
     /// The answer was stopped by the user before it finished.
@@ -178,6 +179,7 @@ struct TripAIChatMessage: Codable, Identifiable, Sendable, Equatable {
         text: String,
         planJSON: String? = nil,
         stopRefs: [String: UUID]? = nil,
+        stopSnapshots: [String: TripAIItinerarySnapshot.Stop]? = nil,
         createdAt: Date = Date(),
         appliedAt: Date? = nil,
         isInterrupted: Bool = false
@@ -187,6 +189,7 @@ struct TripAIChatMessage: Codable, Identifiable, Sendable, Equatable {
         self.text = text
         self.planJSON = planJSON
         self.stopRefs = stopRefs
+        self.stopSnapshots = stopSnapshots
         self.createdAt = createdAt
         self.appliedAt = appliedAt
         self.isInterrupted = isInterrupted
@@ -309,6 +312,7 @@ struct TripAIResolvedPlan: Sendable {
         let transport: TripAIFieldUpdate<String>
         let arrivalMinutes: TripAIFieldUpdate<Int>
         let notes: TripAIFieldUpdate<String>
+        var restoredStop: TripAIItinerarySnapshot.Stop? = nil
     }
 
     struct Day: Sendable {
@@ -405,6 +409,7 @@ enum TripAIPlanner {
     struct Request: Sendable {
         let messages: [[String: String]]
         let stopRefs: [String: UUID]
+        let stopSnapshots: [String: TripAIItinerarySnapshot.Stop]
     }
 
     // MARK: Prompt
@@ -417,6 +422,7 @@ enum TripAIPlanner {
         now: Date
     ) -> Request {
         var refs: [String: UUID] = [:]
+        var stopSnapshots: [String: TripAIItinerarySnapshot.Stop] = [:]
         var refByItemID: [UUID: String] = [:]
         var counter = 0
         for day in snapshot.days {
@@ -424,6 +430,7 @@ enum TripAIPlanner {
                 counter += 1
                 let ref = "S\(counter)"
                 refs[ref] = stop.itemID
+                stopSnapshots[ref] = stop
                 refByItemID[stop.itemID] = ref
             }
         }
@@ -452,7 +459,7 @@ enum TripAIPlanner {
             }
         }
         messages.append(["role": "user", "content": userText])
-        return Request(messages: messages, stopRefs: refs)
+        return Request(messages: messages, stopRefs: refs, stopSnapshots: stopSnapshots)
     }
 
     private static func systemPrompt(dayCount: Int) -> String {
@@ -877,7 +884,8 @@ enum TripAIPlanner {
     static func preview(
         planJSON: String,
         stopRefs: [String: UUID],
-        snapshot: TripAIItinerarySnapshot
+        snapshot: TripAIItinerarySnapshot,
+        stopSnapshots: [String: TripAIItinerarySnapshot.Stop] = [:]
     ) -> TripAIPlanPreview? {
         guard let plan = parsePlan(planJSON) else { return nil }
 
@@ -912,11 +920,32 @@ enum TripAIPlanner {
             for entry in planDay.entries {
                 var itemID: UUID?
                 if let ref = entry.ref {
-                    guard let id = stopRefs[ref], located[id] != nil else {
+                    if let id = stopRefs[ref], located[id] != nil {
+                        itemID = id
+                    } else if let original = stopSnapshots[ref] {
+                        let matches = existingStops.filter {
+                            placeNamesMatch(original.name, $0.name) && original.cityName == $0.cityName
+                        }
+                        if matches.count == 1 {
+                            itemID = matches[0].itemID
+                        } else if matches.isEmpty {
+                            guard referenced.insert(original.itemID).inserted else { continue }
+                            entries.append(TripAIResolvedPlan.Entry(
+                                existingItemID: nil, name: original.name, cityName: original.cityName,
+                                transport: entry.transport == .keep ? (original.transportTypeRaw.map { .set($0) } ?? .clear) : entry.transport,
+                                arrivalMinutes: entry.arrivalMinutes == .keep ? (original.arrivalMinutes.map { .set($0) } ?? .clear) : entry.arrivalMinutes,
+                                notes: entry.notes == .keep ? .set(original.notes) : entry.notes,
+                                restoredStop: original
+                            ))
+                            continue
+                        } else {
+                            missingRefCount += 1
+                            continue
+                        }
+                    } else {
                         missingRefCount += 1
                         continue
                     }
-                    itemID = id
                 } else if let name = entry.name,
                           let existing = existingStops.first(where: { placeNamesMatch(name, $0.name) }) {
                     guard !referenced.contains(existing.itemID),
@@ -1016,7 +1045,11 @@ enum TripAIPlanner {
             warnings.append("\(list)超出行程天数，相关安排不会应用。")
         }
         if missingRefCount > 0 {
-            warnings.append("有 \(missingRefCount) 个地点已不在当前行程中，相关安排不会应用。")
+            return TripAIPlanPreview(
+                plan: TripAIResolvedPlan(days: [], removedItemIDs: []), changes: [],
+                warnings: ["原建议引用的 \(missingRefCount) 个地点已不在当前草稿中，且无法可靠恢复。为避免只应用部分安排，本次已停止；请基于当前行程重新生成建议。"],
+                addedPlaceCount: 0
+            )
         }
 
         return TripAIPlanPreview(
@@ -1394,12 +1427,12 @@ final class TripAIPlannerSession {
                 } onCancel: {
                     consumer.cancel()
                 }
-                self.finishStreaming(raw: raw, stopRefs: request.stopRefs, error: nil, interrupted: false)
+                self.finishStreaming(raw: raw, stopRefs: request.stopRefs, stopSnapshots: request.stopSnapshots, error: nil, interrupted: false)
             } catch {
                 let interrupted = Task.isCancelled
                     || error is CancellationError
                     || (error as? URLError)?.code == .cancelled
-                self.finishStreaming(raw: nil, stopRefs: request.stopRefs, error: interrupted ? nil : error, interrupted: interrupted)
+                self.finishStreaming(raw: nil, stopRefs: request.stopRefs, stopSnapshots: request.stopSnapshots, error: interrupted ? nil : error, interrupted: interrupted)
             }
         }
     }
@@ -1413,7 +1446,7 @@ final class TripAIPlannerSession {
         if isComposingPlan != composingPlan { isComposingPlan = composingPlan }
     }
 
-    private func finishStreaming(raw: String?, stopRefs: [String: UUID], error: Error?, interrupted: Bool) {
+    private func finishStreaming(raw: String?, stopRefs: [String: UUID], stopSnapshots: [String: TripAIItinerarySnapshot.Stop] = [:], error: Error?, interrupted: Bool) {
         streamTask = nil
         if let raw {
             Task { [weak self] in
@@ -1432,7 +1465,8 @@ final class TripAIPlannerSession {
                         role: .assistant,
                         text: result.text,
                         planJSON: result.planJSON,
-                        stopRefs: result.planJSON == nil ? nil : stopRefs
+                        stopRefs: result.planJSON == nil ? nil : stopRefs,
+                        stopSnapshots: result.planJSON == nil ? nil : stopSnapshots
                     )
                     self.renderedBlocks[message.id] = result.blocks
                     self.messages.append(message)
@@ -1476,14 +1510,15 @@ final class TripAIPlannerSession {
         previewTask?.cancel()
         previewTask = Task { [weak self] in
             let computed = await Task.detached(priority: .userInitiated) { () -> [UUID: TripAIPlanPreview] in
-                // An applied answer shows what was applied, frozen at that time.
-                let planned = messages.filter { $0.planJSON != nil && $0.appliedAt == nil }
+                // Keep appliedChanges as history, but compare every plan with the
+                // current draft so discarded/unsaved changes can be applied again.
+                let planned = messages.filter { $0.planJSON != nil }
                 guard !planned.isEmpty else { return [:] }
                 let snapshot = TripAIItinerarySnapshot.make(from: rows)
                 var result: [UUID: TripAIPlanPreview] = [:]
                 for message in planned {
                     guard let json = message.planJSON,
-                          let preview = TripAIPlanner.preview(planJSON: json, stopRefs: message.stopRefs ?? [:], snapshot: snapshot) else { continue }
+                          let preview = TripAIPlanner.preview(planJSON: json, stopRefs: message.stopRefs ?? [:], snapshot: snapshot, stopSnapshots: message.stopSnapshots ?? [:]) else { continue }
                     result[message.id] = preview
                 }
                 return result
@@ -1500,8 +1535,34 @@ final class TripAIPlannerSession {
               let preview = previews[messageID], preview.hasChanges else { return }
         applyingMessageID = messageID
         applyNotices[messageID] = nil
+        let rows = rowsProvider()
+        guard let message = messages.first(where: { $0.id == messageID }) else {
+            applyingMessageID = nil
+            return
+        }
         Task { [weak self] in
             guard let self else { return }
+            let prepared = await Task.detached { () -> (TripAIPlanPreview?, [String: TripAIItinerarySnapshot.Stop]) in
+                let snapshot = TripAIItinerarySnapshot.make(from: rows)
+                let stops = Dictionary(snapshot.days.flatMap(\.stops).map { ($0.itemID, $0) }, uniquingKeysWith: { first, _ in first })
+                var savedStops = message.stopSnapshots ?? [:]
+                for (ref, id) in message.stopRefs ?? [:] where savedStops[ref] == nil {
+                    savedStops[ref] = stops[id]
+                }
+                let current = message.planJSON.flatMap {
+                    TripAIPlanner.preview(planJSON: $0, stopRefs: message.stopRefs ?? [:], snapshot: snapshot, stopSnapshots: savedStops)
+                }
+                return (current, savedStops)
+            }.value
+            guard let preview = prepared.0, preview.hasChanges else {
+                self.applyingMessageID = nil
+                self.applyNotices[messageID] = prepared.0?.warnings.first ?? "当前行程无需调整。"
+                self.refreshPreviews()
+                return
+            }
+            if let index = self.messages.firstIndex(where: { $0.id == messageID }) {
+                self.messages[index].stopSnapshots = prepared.1
+            }
             let outcome = await self.applier(messageID, preview.plan)
             if let errorMessage = outcome.errorMessage {
                 self.applyingMessageID = nil
@@ -1533,7 +1594,9 @@ final class TripAIPlannerSession {
             self.applyingMessageID = nil
             if let index = self.messages.firstIndex(where: { $0.id == messageID }) {
                 self.messages[index].appliedAt = Date()
-                self.messages[index].appliedChanges = applied
+                if self.messages[index].appliedChanges == nil {
+                    self.messages[index].appliedChanges = applied
+                }
             }
             self.appliedCount += 1
             self.undoableMessageID = outcome.undo == nil ? nil : messageID

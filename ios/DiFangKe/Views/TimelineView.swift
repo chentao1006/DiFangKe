@@ -2247,7 +2247,8 @@ struct TimelineScene<Content: View>: View {
                 .map { transport in
                 let boundedStart = max(transport.startTime, startOfDay)
                 let boundedEnd = min(max(transport.endTime, boundedStart), endOfDay)
-                let decoded = (try? JSONDecoder().decode([CodableCoordinate].self, from: transport.pointsData)) ?? []
+                let decoded = DashboardRouteArchive.transportPoints(data: transport.pointsData, start: transport.startTime, end: transport.endTime,
+                    boundedStart: boundedStart, boundedEnd: boundedEnd)
                 return TimelineTransportSnapshot(
                     id: transport.recordID,
                     startTime: boundedStart,

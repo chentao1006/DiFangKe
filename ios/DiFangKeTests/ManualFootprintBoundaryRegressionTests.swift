@@ -775,6 +775,52 @@ final class ManualFootprintBoundaryRegressionTests: XCTestCase {
         ))
     }
 
+    func testOvernightStayKeepsEveryDayThroughMorning() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let start = calendar.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 20))!
+        let midnight = calendar.date(from: DateComponents(year: 2026, month: 12, day: 10))!
+        let end = calendar.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 7))!
+        let intervals = TimelineBuilder.calendarDayIntervals(start: start, end: end, calendar: calendar)
+        XCTAssertEqual(intervals.count, 2)
+        XCTAssertEqual(intervals.first?.start, start)
+        XCTAssertEqual(intervals.first?.end, midnight)
+        XCTAssertEqual(intervals.last?.start, midnight)
+        XCTAssertEqual(intervals.last?.end, end)
+        XCTAssertEqual(intervals.reduce(0) { $0 + $1.end.timeIntervalSince($1.start) }, end.timeIntervalSince(start))
+        XCTAssertEqual(TimelineBuilder.calendarDayIntervals(start: start, end: midnight, calendar: calendar).count, 1)
+    }
+
+    func testLargeIndoorJumpStillRequiresContinuousDepartureEvidence() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let anchor = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: 31.2304, longitude: 121.4737),
+            altitude: 0, horizontalAccuracy: 10, verticalAccuracy: 10,
+            timestamp: now.addingTimeInterval(-9 * 3600)
+        )
+        let shifted = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: 31.2350, longitude: 121.4737),
+            altitude: 0, horizontalAccuracy: 20, verticalAccuracy: 10,
+            course: -1, speed: 0.2, timestamp: now
+        )
+        for sensorIsMoving in [false, true] {
+            XCTAssertFalse(LocationManager.hasConfirmedDeparture(
+                from: anchor, to: shifted, isSamePlace: false,
+                isMovingBySensor: sensorIsMoving, now: now
+            ))
+        }
+        let returned = CLLocation(
+            coordinate: anchor.coordinate, altitude: 0,
+            horizontalAccuracy: 20, verticalAccuracy: 10,
+            course: -1, speed: 0.2, timestamp: now.addingTimeInterval(20)
+        )
+        XCTAssertFalse(LocationManager.hasConfirmedDeparture(
+            from: anchor, to: returned, isSamePlace: true,
+            isMovingBySensor: false, previousCandidate: shifted,
+            now: returned.timestamp
+        ))
+    }
+
     func testSustainedWalkingConfirmsDepartureFromLongStay() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let anchor = CLLocation(
@@ -1033,6 +1079,99 @@ final class ManualFootprintBoundaryRegressionTests: XCTestCase {
 
         XCTAssertEqual(selected?.recordID, current.recordID)
         XCTAssertEqual(selected?.typeRaw, TransportType.bicycle.rawValue)
+    }
+
+    func testMovingArrivalInsideStayRadiusDoesNotStartStayEarly() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let duration = AppConfig.shared.stayDurationThreshold
+        func point(_ seconds: Double, speed: Double) -> CLLocation {
+            CLLocation(coordinate: CLLocationCoordinate2D(latitude: 25.10, longitude: 102.73),
+                       altitude: 0, horizontalAccuracy: 10, verticalAccuracy: 10, course: 0,
+                       speed: speed, timestamp: start.addingTimeInterval(seconds))
+        }
+        let arrival = [point(0, speed: 3.31), point(6, speed: 3.35), point(12, speed: 4.97),
+                       point(36, speed: 0.71), point(36 + duration, speed: -1)]
+        XCTAssertFalse(PersistentTimelineBuilder.isConfirmedStayCluster(arrival))
+        XCTAssertTrue(PersistentTimelineBuilder.isConfirmedStayCluster(Array(arrival.suffix(2))))
+        XCTAssertFalse(PersistentTimelineBuilder.isConfirmedStayCluster([point(0, speed: 0), point(duration - 1, speed: 0)]))
+        XCTAssertTrue(PersistentTimelineBuilder.isConfirmedStayCluster([point(0, speed: -1), point(duration, speed: -1)]))
+    }
+
+    func testSamePlaceStaysDoNotMergeAcrossRawRoundTripBeforeTransportIsSaved() async throws {
+        let context = ModelContext(try makeContainer())
+        let day = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: 1_800_000_000))
+        let start = day.addingTimeInterval(7 * 3600)
+        let home = CLLocationCoordinate2D(latitude: 25.10, longitude: 102.73)
+        let before = Footprint(date: day, startTime: start, endTime: start.addingTimeInterval(600),
+                               footprintLocations: [home], locationHash: "home", duration: 600, status: .confirmed)
+        let after = Footprint(date: day, startTime: start.addingTimeInterval(1200), endTime: start.addingTimeInterval(1800),
+                              footprintLocations: [home], locationHash: "home", duration: 600, status: .confirmed)
+        let placeID = UUID()
+        before.placeID = placeID
+        after.placeID = placeID
+        context.insert(before)
+        context.insert(after)
+        try context.save()
+        let raw = (0...20).map { index in
+            let outward = Double(min(index, 20 - index)) / 10
+            return CLLocation(
+                coordinate: CLLocationCoordinate2D(latitude: home.latitude + outward * 0.01, longitude: home.longitude),
+                altitude: 0, horizontalAccuracy: 10, verticalAccuracy: 10, course: 0, speed: 4,
+                timestamp: before.endTime.addingTimeInterval(Double(index) * 30)
+            )
+        }
+        XCTAssertTrue(TimelineBuilder.hasRawMovementBetween(before, after, points: raw))
+        await PersistentTimelineBuilder.mergeConsecutiveFootprints(for: day, in: context, allRawPoints: raw)
+        let retained = try context.fetch(FetchDescriptor<Footprint>())
+        XCTAssertEqual(retained.count, 2)
+        XCTAssertEqual(before.endTime, start.addingTimeInterval(600))
+        XCTAssertEqual(after.startTime, start.addingTimeInterval(1200))
+        XCTAssertTrue(try context.fetch(FetchDescriptor<TransportRecord>()).isEmpty)
+
+        let stationary = raw.map { point in
+            CLLocation(coordinate: home, altitude: 0, horizontalAccuracy: 10, verticalAccuracy: 10,
+                       timestamp: point.timestamp)
+        }
+        XCTAssertFalse(TimelineBuilder.hasRawMovementBetween(before, after, points: stationary))
+        await PersistentTimelineBuilder.mergeConsecutiveFootprints(for: day, in: context, allRawPoints: stationary)
+        XCTAssertEqual(try context.fetch(FetchDescriptor<Footprint>()).count, 1)
+    }
+
+    func testTransportReadPreservesDashedStayAnchorsOutsideObservedInterval() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let end = start.addingTimeInterval(600)
+        let points = [
+            CodableCoordinate(lat: 31.23, lon: 121.47, timestamp: start.addingTimeInterval(-900),
+                              isSyntheticPadding: true, isStableStayBoundary: true),
+            CodableCoordinate(lat: 31.231, lon: 121.471, timestamp: start.addingTimeInterval(-10)),
+            CodableCoordinate(lat: 31.232, lon: 121.472, timestamp: start),
+            CodableCoordinate(lat: 31.233, lon: 121.473, timestamp: end),
+            CodableCoordinate(lat: 31.234, lon: 121.474, timestamp: end.addingTimeInterval(10)),
+            CodableCoordinate(lat: 31.235, lon: 121.475, timestamp: end.addingTimeInterval(300),
+                              isSyntheticPadding: true)
+        ]
+        let full = DashboardRouteArchive.clippedTransportPoints(
+            points, start: start, end: end, boundedStart: start, boundedEnd: end
+        )
+        XCTAssertEqual(full.map(\.timestamp), [points[0].timestamp, start, end, points[5].timestamp])
+        XCTAssertEqual(full.first?.isStableStayBoundary, true)
+        let path = full.map {
+            TransportPathPoint(coordinate: CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon),
+                               timestamp: $0.timestamp, isSyntheticPadding: $0.isSyntheticPadding ?? false)
+        }
+        XCTAssertTrue(Transport.isInferredGap(path[0], path[1]))
+        XCTAssertTrue(Transport.isInferredGap(path[2], path[3]))
+
+        let nextDay = DashboardRouteArchive.clippedTransportPoints(
+            points, start: start, end: end,
+            boundedStart: start.addingTimeInterval(300), boundedEnd: end
+        )
+        XCTAssertEqual(nextDay.map(\.timestamp), [end, points[5].timestamp])
+        let previousDay = DashboardRouteArchive.clippedTransportPoints(
+            points, start: start, end: end,
+            boundedStart: start, boundedEnd: start.addingTimeInterval(300)
+        )
+        XCTAssertEqual(previousDay.map(\.timestamp), [points[0].timestamp, start])
     }
 
     func testAutomaticStartDoesNotKeepOldHeartbeatOrMergedStart() throws {

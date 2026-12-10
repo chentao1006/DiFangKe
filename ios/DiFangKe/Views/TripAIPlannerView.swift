@@ -333,7 +333,7 @@ struct TripAIPlannerView: View {
     @ViewBuilder
     private func planCard(for message: TripAIChatMessage) -> some View {
         let isApplied = message.appliedAt != nil
-        let preview = isApplied ? nil : session.previews[message.id]
+        let preview = session.previews[message.id]
         let changes = isApplied ? (message.appliedChanges ?? []) : (preview?.changes ?? [])
         let isApplying = session.applyingMessageID == message.id
         VStack(alignment: .leading, spacing: 12) {
@@ -376,6 +376,14 @@ struct TripAIPlannerView: View {
                     Text("正在比对当前行程…")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                }
+            }
+
+            if isApplied, let preview {
+                ForEach(preview.warnings, id: \.self) { warning in
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
             }
 
@@ -435,11 +443,12 @@ struct TripAIPlannerView: View {
                         .controlSize(.small)
                 }
             }
-        } else if let preview, preview.hasChanges {
+        }
+        if !isApplying, let preview, preview.hasChanges {
             Button {
                 requestApply(message.id, preview: preview)
             } label: {
-                Label("应用建议", systemImage: "checkmark")
+                Label(isApplied ? "重新应用" : "应用建议", systemImage: isApplied ? "arrow.clockwise" : "checkmark")
                     .font(.subheadline.weight(.semibold))
                     .frame(maxWidth: .infinity)
             }

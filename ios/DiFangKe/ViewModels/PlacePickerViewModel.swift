@@ -25,7 +25,7 @@ struct PlaceSearchResult: Identifiable, Hashable, Sendable {
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
-struct PlaceSearchScope: Sendable {
+struct PlaceSearchScope: Sendable, Equatable {
     let cityName: String
     let countryCode: String
     let countryName: String
@@ -57,6 +57,8 @@ class PlacePickerViewModel: NSObject, ObservableObject {
     }
 
     func search(query: String, userCoord: CLLocationCoordinate2D?, scope: PlaceSearchScope? = nil, suggestPopularPlaces: Bool = false) {
+        let preservesPopularResults = isShowingPopularPlaces && activeScope == scope
+            && suggestPopularPlaces && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         searchError = nil
         activeScope = scope
         searchTask?.cancel()
@@ -76,7 +78,7 @@ class PlacePickerViewModel: NSObject, ObservableObject {
 
         activeQuery = normalizedQuery
         finalizedQuery = ""
-        searchResults = []
+        if !preservesPopularResults { searchResults = [] }
         isSearching = true
         if scope == nil { searchCompleter.queryFragment = normalizedQuery }
 
@@ -110,32 +112,7 @@ class PlacePickerViewModel: NSObject, ObservableObject {
     }
 
     private func popularPlaces(in scope: PlaceSearchScope) async throws -> [PlaceSearchResult] {
-        let config = AppConfig.shared
-        let radius = config.tripPopularPlacesRadiusKm * 1000
-        let limit = config.tripPopularPlacesLimit
-        let categories = config.tripPopularAppleCategories
-        let task = Task.detached {
-            guard let center = scope.coordinate else { throw URLError(.badURL) }
-            let request = MKLocalPointsOfInterestRequest(center: center, radius: radius)
-            request.pointOfInterestFilter = MKPointOfInterestFilter(including: categories.map { MKPointOfInterestCategory(rawValue: $0) })
-            let response = try? await MKLocalSearch(request: request).start()
-            try Task.checkCancellation()
-            let origin = CLLocation(latitude: center.latitude, longitude: center.longitude)
-            let apple = (response?.mapItems ?? []).filter { item in
-                let country = item.placemark.isoCountryCode
-                return (country == nil || scope.countryCode.isEmpty || country?.caseInsensitiveCompare(scope.countryCode) == .orderedSame)
-                    && origin.distance(from: item.placemark.location ?? CLLocation(latitude: item.placemark.coordinate.latitude, longitude: item.placemark.coordinate.longitude)) <= radius
-            }.map { PlaceSearchResult(name: $0.name ?? "", address: $0.placemark.title ?? "", coordinate: $0.placemark.coordinate) }
-            if !apple.isEmpty { return Array(apple.prefix(limit)) }
-            // Overseas MapKit POI coverage may differ from its visible map tiles.
-            let fallback = try await OpenStreetMapGeocoder.shared.pointsOfInterest(near: center, radius: radius)
-            return Array(fallback.prefix(limit))
-        }
-        return try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
-        }
+        try await OpenStreetMapGeocoder.shared.popularPlaces(in: scope)
     }
 
     /// Full search pipeline for one query, without debounce or completer
@@ -176,7 +153,7 @@ class PlacePickerViewModel: NSObject, ObservableObject {
         return prioritizeExactMatches(convertedFallback, over: globalResults, query: normalizedQuery)
     }
 
-    // Regional hints alone are not a boundary: validate every provider's results.
+    // The selected city is a ranking preference, never a text-search boundary.
     nonisolated private static func scopedCandidates(query: String, scope: PlaceSearchScope, radius: Double) async -> [PlaceSearchResult] {
         let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !keyword.isEmpty else { return [] }
@@ -187,24 +164,29 @@ class PlacePickerViewModel: NSObject, ObservableObject {
         }
         let response = try? await MKLocalSearch(request: request).start()
         guard !Task.isCancelled else { return [] }
-        let apple = (response?.mapItems ?? []).filter {
-            scope.countryCode.isEmpty || $0.placemark.isoCountryCode?.caseInsensitiveCompare(scope.countryCode) == .orderedSame
-        }.map {
+        let apple = (response?.mapItems ?? []).map {
             PlaceSearchResult(name: $0.name ?? "位置", address: $0.placemark.title ?? "", coordinate: $0.placemark.coordinate)
         }
         let fallback = await OpenStreetMapGeocoder.shared.search(
-            query: keyword, countryCode: scope.countryCode, near: scope.coordinate, radius: radius
+            query: keyword, near: scope.coordinate, radius: radius, bounded: false
         ).map { PlaceSearchResult(name: $0.name, address: $0.address, coordinate: $0.coordinate) }
+        guard !Task.isCancelled else { return [] }
+        let global = await OpenStreetMapGeocoder.shared.search(query: keyword).map {
+            PlaceSearchResult(name: $0.name, address: $0.address, coordinate: $0.coordinate)
+        }
         guard !Task.isCancelled else { return [] }
         var seen = Set<String>()
         let origin = scope.coordinate.map { CLLocation(latitude: $0.latitude, longitude: $0.longitude) }
-        return (apple + fallback).filter { result in
-            if let origin {
-                let location = CLLocation(latitude: result.coordinate.latitude, longitude: result.coordinate.longitude)
-                guard origin.distance(from: location) <= radius else { return false }
+        var nearby: [PlaceSearchResult] = []
+        var elsewhere: [PlaceSearchResult] = []
+        for result in apple + fallback + global where seen.insert(result.id).inserted {
+            if let origin, origin.distance(from: CLLocation(latitude: result.coordinate.latitude, longitude: result.coordinate.longitude)) <= radius {
+                nearby.append(result)
+            } else {
+                elsewhere.append(result)
             }
-            return seen.insert(result.id).inserted
         }
+        return nearby + elsewhere
     }
 
     private func searchMapItems(query: String, near coordinate: CLLocationCoordinate2D?) async -> [PlaceSearchResult] {
