@@ -710,6 +710,103 @@ final class ManualFootprintBoundaryRegressionTests: XCTestCase {
         ))
     }
 
+    func testRestoringHistoryKeepsAcceptedFixesNewerThanDiskSnapshot() async {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        func point(_ seconds: Double, _ latitude: Double) -> CLLocation {
+            CLLocation(coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: 102.73),
+                       altitude: 0, horizontalAccuracy: 10, verticalAccuracy: 10,
+                       timestamp: start.addingTimeInterval(seconds))
+        }
+        let old = point(0, 25.10)
+        let disk = point(300, 25.10)
+        let accepted = point(300, 25.11)
+        let latest = point(310, 25.12)
+        let merged = await Task.detached {
+            LocationManager.mergingRestoredLocations([old, disk], live: [accepted, latest])
+        }.value
+        XCTAssertEqual(merged.map(\.timestamp), [old.timestamp, accepted.timestamp, latest.timestamp])
+        XCTAssertEqual(merged[1].coordinate.latitude, accepted.coordinate.latitude)
+        XCTAssertEqual(merged.last?.coordinate.latitude, latest.coordinate.latitude)
+    }
+
+    func testStationarySamplingKeepsNormalFilteringAndBoundsProbeWindow() {
+        XCTAssertGreaterThan(AppConfig.shared.automaticStationaryWatchDistanceFilter, 0)
+        XCTAssertGreaterThan(AppConfig.shared.stationaryLocationProbeDuration, 0)
+        XCTAssertLessThan(AppConfig.shared.stationaryLocationProbeDuration, AppConfig.shared.rawStationaryHeartbeatInterval)
+        XCTAssertLessThan(AppConfig.shared.stationaryLocationProbeDuration, AppConfig.shared.stationaryLocationSampleInterval)
+    }
+
+    func testRecoveryRetriesFailedSubmissionAndDeduplicatesOnlySubmittedEpisode() {
+        var state = CurrentLiveActivityManager.RecoveryNotificationState()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let retryAt = start.addingTimeInterval(AppConfig.shared.liveActivityRecoveryRetryInterval)
+        let first = CurrentLiveActivityManager.recoveryEpisode(kind: .transport, startedAt: start)
+        let next = CurrentLiveActivityManager.recoveryEpisode(kind: .transport, startedAt: start.addingTimeInterval(3600))
+        XCTAssertTrue(state.begin(first, now: start))
+        XCTAssertFalse(state.begin(first, now: start))
+        state.complete(first, submitted: false)
+        XCTAssertFalse(state.begin(first, now: start)) // no per-fix permission/failure retry storm
+        XCTAssertTrue(state.begin(first, now: retryAt))
+        state.complete(first, submitted: true)
+        XCTAssertFalse(state.begin(first, now: retryAt))
+        XCTAssertTrue(state.begin(next, now: retryAt)) // next trip is not blocked by old cooldown
+        state.complete(next, submitted: false)
+        XCTAssertTrue(state.begin(next, now: retryAt.addingTimeInterval(AppConfig.shared.liveActivityRecoveryRetryInterval)))
+        state.complete(next, submitted: true)
+        var restored = CurrentLiveActivityManager.RecoveryNotificationState(submittedEpisode: state.submittedEpisode)
+        XCTAssertFalse(restored.begin(next))
+    }
+
+    func testEarlyRideConfirmsInsidePlaceNamingRadiusWithoutMotion() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func point(_ latitude: Double, _ seconds: Double, speed: Double = 3, accuracy: Double = 10) -> CLLocation {
+            CLLocation(coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: 121.4737),
+                       altitude: 0, horizontalAccuracy: accuracy, verticalAccuracy: 10,
+                       course: 0, speed: speed, timestamp: now.addingTimeInterval(seconds))
+        }
+        // Both fixes remain within the old 150 m gate and the same named place.
+        let first = point(31.23075, 0)
+        let second = point(31.23105, 12)
+        for stayAge in [600.0, 9 * 3600.0] {
+            let anchor = point(31.2304, -stayAge, speed: 0)
+            XCTAssertTrue(LocationManager.isPlausibleDepartureCandidate(from: anchor, to: first, isSamePlace: true))
+            XCTAssertFalse(LocationManager.hasConfirmedDeparture(
+                from: anchor, to: first, isSamePlace: true, isMovingBySensor: false, now: first.timestamp))
+            XCTAssertTrue(LocationManager.hasConfirmedDeparture(
+                from: anchor, to: second, isSamePlace: true, isMovingBySensor: false,
+                previousCandidate: first, now: second.timestamp))
+            let returned = point(31.23042, 12)
+            XCTAssertFalse(LocationManager.hasConfirmedDeparture(
+                from: anchor, to: returned, isSamePlace: true, isMovingBySensor: false,
+                previousCandidate: first, now: returned.timestamp))
+            let noisy = point(31.23105, 12, accuracy: 90)
+            XCTAssertFalse(LocationManager.hasConfirmedDeparture(
+                from: anchor, to: noisy, isSamePlace: true, isMovingBySensor: false,
+                previousCandidate: first, now: noisy.timestamp))
+            let expired = point(31.23105, AppConfig.shared.departureConfirmationMaxInterval + 1)
+            XCTAssertFalse(LocationManager.hasConfirmedDeparture(
+                from: anchor, to: expired, isSamePlace: true, isMovingBySensor: false,
+                previousCandidate: first, now: expired.timestamp))
+        }
+    }
+
+    func testClearGPSProgressConfirmsWithoutReportedSpeedOrMotion() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func point(_ latitude: Double, _ seconds: Double) -> CLLocation {
+            CLLocation(coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: 121.4737),
+                       altitude: 0, horizontalAccuracy: 15, verticalAccuracy: 10,
+                       course: -1, speed: -1, timestamp: now.addingTimeInterval(seconds))
+        }
+        let anchor = point(31.2304, -9 * 3600)
+        let first = point(31.2320, 0)
+        let second = point(31.2326, 20)
+        XCTAssertTrue(LocationManager.hasConfirmedDeparture(
+            from: anchor, to: second, isSamePlace: false, isMovingBySensor: false,
+            previousCandidate: first, now: second.timestamp))
+        XCTAssertFalse(LocationManager.hasConfirmedDeparture(
+            from: anchor, to: second, isSamePlace: false, isMovingBySensor: false, now: second.timestamp))
+    }
+
     func testReportedHighSpeedConfirmsDepartureAfterMeaningfulDistance() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let anchor = CLLocation(
@@ -1095,6 +1192,48 @@ final class ManualFootprintBoundaryRegressionTests: XCTestCase {
         XCTAssertTrue(PersistentTimelineBuilder.isConfirmedStayCluster(Array(arrival.suffix(2))))
         XCTAssertFalse(PersistentTimelineBuilder.isConfirmedStayCluster([point(0, speed: 0), point(duration - 1, speed: 0)]))
         XCTAssertTrue(PersistentTimelineBuilder.isConfirmedStayCluster([point(0, speed: -1), point(duration, speed: -1)]))
+    }
+
+    func testSparseStationaryStayMergesAcrossLongSilenceButPreservesBoundaries() async throws {
+        for boundary in ["none", "manual", "transport", "movement", "missingAnchor"] {
+            let context = ModelContext(try makeContainer())
+            let day = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: 1_800_000_000))
+            let home = CLLocationCoordinate2D(latitude: 25.099846, longitude: 102.737091)
+            func time(_ hour: Int, _ minute: Int) -> Date {
+                day.addingTimeInterval(Double(hour * 3600 + minute * 60))
+            }
+            let first = Footprint(date: day, startTime: time(18, 58), endTime: time(19, 25),
+                                  footprintLocations: [home], locationHash: "home", duration: 27 * 60,
+                                  status: boundary == "manual" ? .manual : .confirmed)
+            let second = Footprint(date: day, startTime: time(20, 34), endTime: time(20, 39),
+                                   footprintLocations: [home], locationHash: "home", duration: 5 * 60,
+                                   status: .confirmed)
+            // Continuity must also work before either stay is linked to a Place.
+            context.insert(first)
+            context.insert(second)
+            if boundary == "transport" {
+                context.insert(TransportRecord(day: day, startTime: time(19, 30), endTime: time(20, 30),
+                                               typeRaw: TransportType.bicycle.rawValue, distance: 2000,
+                                               averageSpeed: 2, pointsData: Data()))
+            }
+            var raw = [time(19, 16), time(19, 22), time(20, 34), time(20, 39)].map {
+                CLLocation(coordinate: home, altitude: 0, horizontalAccuracy: 12, verticalAccuracy: 10, timestamp: $0)
+            }
+            if boundary == "movement" {
+                raw.insert(CLLocation(coordinate: CLLocationCoordinate2D(latitude: home.latitude + 0.01, longitude: home.longitude),
+                                      altitude: 0, horizontalAccuracy: 10, verticalAccuracy: 10, timestamp: time(20, 0)), at: 2)
+            } else if boundary == "missingAnchor" {
+                raw.removeFirst(2)
+            }
+            await PersistentTimelineBuilder.mergeConsecutiveFootprints(for: day, in: context, allRawPoints: raw)
+            XCTAssertEqual(try context.fetchCount(FetchDescriptor<Footprint>()), boundary == "none" ? 1 : 2, boundary)
+            XCTAssertEqual(first.endTime, boundary == "none" ? time(20, 39) : time(19, 25), boundary)
+            if boundary == "none" {
+                XCTAssertEqual(first.duration, time(20, 39).timeIntervalSince(time(18, 58)))
+                await PersistentTimelineBuilder.mergeConsecutiveFootprints(for: day, in: context, allRawPoints: raw)
+                XCTAssertEqual(try context.fetchCount(FetchDescriptor<Footprint>()), 1)
+            }
+        }
     }
 
     func testSamePlaceStaysDoNotMergeAcrossRawRoundTripBeforeTransportIsSaved() async throws {

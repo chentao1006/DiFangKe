@@ -636,7 +636,7 @@
     <!-- 自动停留期间仍保持的离开监测：目标精度 20 米，小幅提前捕捉起步，低于移动中的最高精度 -->
     <key>AUTOMATIC_STATIONARY_WATCH_ACCURACY</key>
     <real>20</real>
-    <!-- 静止监测中触发离开判断的位移门槛（米） -->
+    <!-- 自动停留常态的位移过滤（米）；定时探测仅短暂取消过滤，收到有效点后恢复 -->
     <key>AUTOMATIC_STATIONARY_WATCH_DISTANCE_FILTER</key>
     <real>5</real>
     <!-- 单个准确且速度达到 2.2 m/s 的离开点即可唤醒高精度；保留位移下限和精度倍数以抑制漂移 -->
@@ -651,9 +651,15 @@
     <!-- 离开事件允许的定位精度相对恶化倍数 -->
     <key>LOW_POWER_DEPARTURE_ACCURACY_RATIO</key>
     <real>1.5</real>
-    <!-- 自动静止省电期间单次定位采样间隔（秒）：15 分钟 -->
+    <!-- 自动停留监测刷新间隔（秒）：仅在进程获得执行机会时运行，不是系统定时采样保证 -->
     <key>STATIONARY_LOCATION_SAMPLE_INTERVAL</key>
     <real>900</real>
+    <!-- 停留探测取消位移过滤的最长执行窗口（秒），保持停留精度，不提升至 Best -->
+    <key>STATIONARY_LOCATION_PROBE_DURATION</key>
+    <real>30</real>
+    <!-- 同次停留/出行实时活动恢复通知提交失败后的重试间隔（秒） -->
+    <key>LIVE_ACTIVITY_RECOVERY_RETRY_INTERVAL</key>
+    <real>60</real>
     <!-- 运动分类缺失或误报时，仅凭更紧密的坐标聚集确认静止：时长、半径、占比 -->
     <key>LOW_POWER_STRICT_DWELL_DURATION</key>
     <real>300</real>

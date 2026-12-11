@@ -527,6 +527,14 @@ class AppConfig {
     var lowPowerDepartureDistanceFloor: Double { double(forKey: "LOW_POWER_DEPARTURE_DISTANCE_FLOOR") }
     var lowPowerDepartureAccuracyRatio: Double { double(forKey: "LOW_POWER_DEPARTURE_ACCURACY_RATIO") }
 
+    var liveActivityRecoveryRetryInterval: Double {
+        double(forKey: "LIVE_ACTIVITY_RECOVERY_RETRY_INTERVAL")
+    }
+
+    var stationaryLocationProbeDuration: Double {
+        double(forKey: "STATIONARY_LOCATION_PROBE_DURATION")
+    }
+
     var stationaryLocationSampleInterval: Double {
         double(forKey: "STATIONARY_LOCATION_SAMPLE_INTERVAL")
     }

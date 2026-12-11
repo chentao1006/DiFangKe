@@ -1285,6 +1285,29 @@ class TimelineBuilder {
         )
     }
 
+    /// Sparse stationary fixes on both sides of a sampling pause still belong
+    /// to one stay. Require observed anchors, rather than treating missing data
+    /// or a shared place ID alone as evidence of continuity.
+    static func hasStationaryContinuity(_ first: Footprint, _ second: Footprint, points: [CLLocation]) -> Bool {
+        guard first.endTime < second.startTime else { return false }
+        let config = AppConfig.shared
+        let reliable = points.filter {
+            $0.timestamp >= first.startTime && $0.timestamp <= second.endTime
+                && $0.horizontalAccuracy > 0
+                && $0.horizontalAccuracy <= config.habitAnalysisAccuracyThreshold
+        }
+        guard let before = reliable.last(where: { $0.timestamp <= first.endTime }),
+              let after = reliable.first(where: { $0.timestamp >= second.startTime }) else { return false }
+        let firstCenter = CLLocation(latitude: first.latitude, longitude: first.longitude)
+        let secondCenter = CLLocation(latitude: second.latitude, longitude: second.longitude)
+        return reliable.lazy.filter {
+            $0.timestamp >= before.timestamp && $0.timestamp <= after.timestamp
+        }.allSatisfy {
+            $0.distance(from: firstCenter) < config.stayDistanceThreshold
+                && $0.distance(from: secondCenter) < config.stayDistanceThreshold
+        }
+    }
+
     static func hasSignificantMovement(between f1: FootprintLite, and f2: FootprintLite, points: [CLLocation]) -> Bool {
         if points.isEmpty { return false }
         
@@ -3162,7 +3185,7 @@ class PersistentTimelineBuilder {
             let isSameLogicalPlace = (current.placeID != nil && current.placeID == next.placeID)
             // 如果两个足迹距离小于阈值，且间隔小于配置的合并时长，则视作同一地点
             let mergeThreshold = isSameLogicalPlace ? max(threshold, AppConfig.shared.samePlaceMergeBonusThreshold) : threshold
-            let mergeGapLimit = isSameLogicalPlace ? 3600.0 : AppConfig.shared.stayMergeGapThreshold
+            let mergeGapLimit = isSameLogicalPlace ? AppConfig.shared.samePlaceMergeGapThreshold : AppConfig.shared.stayMergeGapThreshold
 
             // 硬规则：只要两个足迹之间存在有效交通记录，就绝不能合并。
             let cEnd = current.endTime
@@ -3185,7 +3208,8 @@ class PersistentTimelineBuilder {
                 continue
             }
 
-            if dist < mergeThreshold && gap < mergeGapLimit {
+            if dist < mergeThreshold && (gap < mergeGapLimit
+                || TimelineBuilder.hasStationaryContinuity(current, next, points: allRawPoints)) {
                 // Returning to the same place does not erase the journey in
                 // between. Apply the shared raw-evidence check before merging.
                 if TimelineBuilder.hasRawMovementBetween(current, next, points: allRawPoints) {

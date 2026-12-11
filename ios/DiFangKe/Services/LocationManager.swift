@@ -38,7 +38,37 @@ final class RawLocationStore {
     
     private let fileManager = FileManager.default
     private let directoryName = "RawLocations"
-    private let saveQueue = DispatchQueue(label: "com.ct106.difangke.rawsave", qos: .background)
+    private let saveQueue = DispatchQueue(label: "com.ct106.difangke.rawsave", qos: .utility)
+#if !WIDGET_EXTENSION
+    // UIKit task lifetime belongs to the main actor; the file queue captures
+    // this isolated owner rather than the non-Sendable store itself.
+    @MainActor private final class WriteLifecycle {
+        private var pendingWrites = 0
+        private var backgroundTask = UIBackgroundTaskIdentifier.invalid
+
+        func begin() {
+            pendingWrites += 1
+            guard backgroundTask == .invalid else { return }
+            backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "RawLocationWrite") { [weak self] in
+                Task { @MainActor in self?.endBackgroundTask() }
+            }
+        }
+
+        func finish() {
+            pendingWrites -= 1
+            guard pendingWrites == 0 else { return }
+            endBackgroundTask()
+        }
+
+        private func endBackgroundTask() {
+            guard backgroundTask != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(backgroundTask)
+            backgroundTask = .invalid
+        }
+    }
+
+    @MainActor private lazy var writeLifecycle = WriteLifecycle()
+#endif
     
     private init() {
         createDirectoryIfNeeded()
@@ -103,23 +133,32 @@ final class RawLocationStore {
     }
 
     private func getFileURL(for date: Date, device: String? = nil) -> URL {
+        Self.getFileURL(for: date, device: device, directory: baseDirectory)
+    }
+
+    private static func getFileURL(for date: Date, device: String? = nil, directory: URL) -> URL {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         let baseName = formatter.string(from: date)
         let fileName = device == nil ? "\(baseName).csv" : "\(baseName)-\(device!).csv"
-        return baseDirectory.appendingPathComponent(fileName)
+        return directory.appendingPathComponent(fileName)
     }
     
+#if !WIDGET_EXTENSION
     /// 保存单个位置点到当日文件
-    func saveLocation(_ location: CLLocation, completion: (() -> Void)? = nil) {
-        saveQueue.async { [weak self] in
-            guard let self = self else { return }
-            let url = self.getFileURL(for: location.timestamp)
+    @MainActor
+    func saveLocation(_ location: CLLocation, completion: (@MainActor @Sendable () -> Void)? = nil) {
+        let lifecycle = writeLifecycle
+        lifecycle.begin()
+        let directory = baseDirectory
+        saveQueue.async {
+            defer { Task { @MainActor in lifecycle.finish() } }
+            let url = Self.getFileURL(for: location.timestamp, directory: directory)
             let line = "\(location.timestamp.timeIntervalSince1970),\(location.coordinate.latitude),\(location.coordinate.longitude),\(location.horizontalAccuracy),\(location.speed)\n"
             
             do {
                 let data = Data(line.utf8)
-                if self.fileManager.fileExists(atPath: url.path) {
+                if FileManager.default.fileExists(atPath: url.path) {
                     let fileHandle = try FileHandle(forWritingTo: url)
                     defer { try? fileHandle.close() }
                     try fileHandle.seekToEnd()
@@ -142,6 +181,13 @@ final class RawLocationStore {
         }
     }
     
+#endif
+    func waitForPendingWrites() async {
+        await withCheckedContinuation { continuation in
+            saveQueue.async { continuation.resume() }
+        }
+    }
+
     /// 读取指定日期的所有坐标点
     func loadLocations(for date: Date, filtered: Bool = true) -> [CLLocation] {
         let url = getFileURL(for: date)
@@ -1327,7 +1373,7 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
     }
     
     func checkLiveActivity(forceContentUpdate: Bool = false) {
-        guard let context = modelContext else { return }
+        // Recovery notifications do not require SwiftData to have opened.
         guard let location = lastLocation ?? potentialStopStartLocation else {
             print("[CurrentLiveActivity] waiting for restored or fresh location")
             return
@@ -1336,7 +1382,7 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
         if #available(iOS 16.1, *) {
             CurrentLiveActivityManager.shared.updateLiveActivity(
                 location: location,
-                modelContext: context,
+                modelContext: modelContext,
                 forceContentUpdate: forceContentUpdate
             )
         }
@@ -1378,6 +1424,8 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
     private var lastGeocodedLocation: CLLocation?
     /// 原始轨迹是后续重建足迹的源数据；定位回调可能在静止时按秒到达，
     /// 因此不论系统回调频率如何，最多每五秒持久化一个原始点。
+    private var locationUpdateRevision = 0
+    private var storeLoadRevision = 0
     private var lastRawLocationSaveTimestamp: Date = .distantPast
     private var lastSavedRawLocation: CLLocation?
     private var rawLocationMinimumSaveInterval: TimeInterval { AppConfig.shared.footprintMinSampleInterval }
@@ -1393,6 +1441,7 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
     private var locationWatchdogTimer: AnyCancellable?
     private var liveActivityRefreshTimer: AnyCancellable?
     private var lastScheduledLiveActivityRefresh = Date.distantPast
+    private var stationaryProbeTask: Task<Void, Never>?
     private var lastStationaryProbeTime: Date = .distantPast
     private var lastStartTrackingAt: Date = .distantPast
     private var isRequestingAlwaysAuthorization = false
@@ -1659,12 +1708,16 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
         stationaryRegionUpdateTask?.cancel()
         stationaryRegionUpdateTask = nil
         print("🚀 Status change detected! Forcing high accuracy boost...")
+        let startsNewBoost = isUsingAutomaticStationaryLowPower || Date() >= departureBoostEndTime
         isUsingAutomaticStationaryLowPower = false
-        stationaryLocationWindow.removeAll()
-        stationaryLowPowerAnchor = nil
-        
-        // 0. 设置 10 分钟出门保护期，覆盖大多数步行出门的起步阶段，防止过早降频造成直线轨迹
-        departureBoostEndTime = Date().addingTimeInterval(AppConfig.shared.departureBoostDuration)
+        finishStationaryDepartureProbe()
+        if startsNewBoost {
+            stationaryLocationWindow.removeAll()
+            stationaryLowPowerAnchor = nil
+            departureBoostEndTime = Date().addingTimeInterval(AppConfig.shared.departureBoostDuration)
+        }
+        // Repeated network/motion callbacks within one boost must not keep
+        // extending its deadline or erase the window used to settle again.
         
         // 在现有会话上提升精度，避免网络/运动事件反复停止连续定位。
         locationManager.allowsBackgroundLocationUpdates = isAlwaysAuthorized
@@ -1804,8 +1857,8 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
                                fraction: AppConfig.shared.lowPowerStrictClusterFraction)
     }
 
-    /// 移动中的自动记录使用连续高精度采样。确认长时间静止后会停止
-    /// 标准定位；Core Motion、围栏、Visit 和显著位置变化会恢复这里的参数。
+    /// 移动时连续高精度采样；自动模式长时停留后保留标准定位离开监测，
+    /// Core Motion、围栏、Visit 和显著位置变化也可恢复这里的参数。
     private func applyContinuousLocationSettings(to manager: CLLocationManager) {
         manager.desiredAccuracy = kCLLocationAccuracyBest
         manager.distanceFilter = kCLDistanceFilterNone
@@ -1929,10 +1982,10 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
             || motion == .running
             || motion == .cycling
             || motion == .automotive
-        let shouldRecoverMovingUpdates = isMovingBySensor
-            || (!isUsingAutomaticStationaryLowPower
-                && uiIsMoving
-                && now.timeIntervalSince(lastMovingEvidenceTime) < AppConfig.shared.uiMovingHoldDuration)
+        // An active continuous session must recover even before its first fix
+        // confirms movement. Otherwise failed delivery waits for the very GPS
+        // evidence that the recovery is meant to obtain.
+        let shouldRecoverMovingUpdates = isMovingBySensor || !isUsingAutomaticStationaryLowPower
 
         let gap: TimeInterval
         if let last = lastUpdateTime {
@@ -1952,24 +2005,41 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
             return
         }
 
-        guard gap > 45 else { return } // 移动中 45 秒没点就恢复，避免开头几百米丢失
+        guard gap > AppConfig.shared.movingRecoveryGapThreshold else { return }
         
         // Throttle recovery attempts to at most once per minute while moving.
-        if now.timeIntervalSince(lastRecoveryBoostTime) < 60 {
+        if now.timeIntervalSince(lastRecoveryBoostTime) < AppConfig.shared.recoveryBoostThrottleInterval {
             return
         }
         lastRecoveryBoostTime = now
 
         print("[LocationManager] ⚠️ No location updates for \(Int(gap))s while moving. Restarting updates…")
         ensureSignificantMonitoringActive()
-        forceHighAccuracyBoost()
+        if isUsingAutomaticStationaryLowPower {
+            forceHighAccuracyBoost()
+        } else {
+            // Restart delivery without repeatedly extending the boost or
+            // erasing the observation window needed to return to low power.
+            applyLocationAccuracyMode()
+            locationManager.startUpdatingLocation()
+        }
+    }
+
+    private func finishStationaryDepartureProbe() {
+        stationaryProbeTask?.cancel()
+        stationaryProbeTask = nil
+        guard isTracking, currentLocationAccuracyMode == .automatic,
+              isUsingAutomaticStationaryLowPower else { return }
+        applyAutomaticStationaryDepartureWatchSettings()
     }
 
     private func requestStationaryDepartureProbeIfNeeded(now: Date, lastUpdateGap: TimeInterval) {
         guard isTracking, isAuthorized,
               currentLocationAccuracyMode == .automatic,
               isUsingAutomaticStationaryLowPower else { return }
-        guard now.timeIntervalSince(lastStationaryProbeTime)
+        guard stationaryProbeTask == nil,
+              lastUpdateGap >= AppConfig.shared.rawStationaryHeartbeatInterval,
+              now.timeIntervalSince(lastStationaryProbeTime)
                 >= AppConfig.shared.stationaryLocationSampleInterval else { return }
         lastStationaryProbeTime = now
         ensureSignificantMonitoringActive()
@@ -1977,8 +2047,14 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
         // with an active standard session: Core Location can cancel the one-shot
         // request and report an error instead of improving departure coverage.
         applyAutomaticStationaryDepartureWatchSettings()
+        locationManager.distanceFilter = kCLDistanceFilterNone
+        stationaryProbeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(AppConfig.shared.stationaryLocationProbeDuration * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.finishStationaryDepartureProbe()
+        }
         locationManager.startUpdatingLocation()
-        print("[LocationManager] 🧭 Refreshing stationary departure watch.")
+        print("[LocationManager] 🧭 Brief stationary sample probe started.")
     }
 
     /// Also called when iOS grants a background refresh opportunity: timers
@@ -2397,6 +2473,7 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
         // A later manual restart must begin with a fresh high-accuracy fix.
         // Do not carry an old stationary decision across an explicit stop.
         isUsingAutomaticStationaryLowPower = false
+        finishStationaryDepartureProbe()
         stationaryLocationWindow.removeAll()
         stationaryLowPowerAnchor = nil
         lastSavedRawLocation = nil
@@ -2888,6 +2965,7 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
         }
 
         if lastLocation == nil || location.timestamp >= lastLocation!.timestamp {
+            locationUpdateRevision += 1
             lastLocation = location
             acceptedLocationUpdates.send((rawLocation, location))
             accuracy = location.horizontalAccuracy
@@ -2896,6 +2974,11 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
         // must not convince the watchdog that live delivery has recovered.
         if isFreshLocation {
             lastUpdateTime = Date()
+            if isLatestInBatch, stationaryProbeTask != nil,
+               location.horizontalAccuracy > 0,
+               location.horizontalAccuracy <= AppConfig.shared.maxGPSAccuracyFilter {
+                finishStationaryDepartureProbe()
+            }
         }
 
         // Indoor fixes often report a plausible speed even while jumping around a
@@ -3003,10 +3086,12 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
             // The power decision uses its own clustered observation window.
             // Neither the UI moving label nor a provisional footprint start
             // can veto a real long indoor stay.
-            let anchor = isFreshLocation && Date() >= departureBoostEndTime
+            // Keep observing during the boost. Otherwise its expiry starts a
+            // second full dwell window and unnecessarily extends high accuracy.
+            let anchor = isFreshLocation
                 ? stationaryAnchor(for: location, motion: motion, isMovingBySensor: isMovingBySensor)
                 : nil
-            let shouldUseStationaryLowPower = anchor != nil
+            let shouldUseStationaryLowPower = anchor != nil && Date() >= departureBoostEndTime
 
             if isUsingAutomaticStationaryLowPower
                 && (isMovingBySensor || hasStrongGPSDepartureEvidence || hasLowPowerGPSDepartureEvidence) {
@@ -3190,6 +3275,9 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
                     to: location,
                     isSamePlace: isSamePlace
                 ) {
+                    if isFreshLocation, isLatestInBatch, isUsingAutomaticStationaryLowPower {
+                        forceHighAccuracyBoost()
+                    }
                     let candidateAge = pendingDepartureLocation.map {
                         location.timestamp.timeIntervalSince($0.timestamp)
                     }
@@ -3293,7 +3381,12 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
         // 长时间宅家/办公后，即使 Core Motion 检测到在走路，也不能让一个室内漂移点
         // 清空停留。运动传感器只负责唤醒 GPS；普通速度的离开必须有第二个持续向外的点。
         let stayDuration = now.timeIntervalSince(startLoc.timestamp)
-        if stayDuration > AppConfig.shared.departureLongStayDuration {
+        // The early GPS wake signal must participate in recognition too. Place
+        // matching has a generous naming radius and is not a physical stay
+        // boundary. Early departures still require two progressing fixes,
+        // including after a short stay, so one indoor jump cannot close it.
+        if stayDuration > AppConfig.shared.departureLongStayDuration
+            || isSamePlace || distance <= AppConfig.shared.departureDistanceThreshold {
             // A large indoor jump is still only one fix. Distance may wake
             // high-accuracy tracking, but must never bypass confirmation.
             guard let previousCandidate,
@@ -3306,7 +3399,6 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
             // Keep the same interval/progress checks for both evidence sources.
             let hasReportedMovement = previousCandidate.speed >= AppConfig.shared.departureConfirmationMinAverageSpeed
                 && location.speed >= AppConfig.shared.departureConfirmationMinAverageSpeed
-            guard isMovingBySensor || hasReportedMovement else { return false }
             let interval = location.timestamp.timeIntervalSince(previousCandidate.timestamp)
             guard interval >= AppConfig.shared.departureConfirmationMinInterval,
                   interval <= AppConfig.shared.departureConfirmationMaxInterval else { return false }
@@ -3315,8 +3407,19 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
             let outwardProgress = distance - previousDistance
             let tripDistance = location.distance(from: previousCandidate)
             let averageSpeed = tripDistance / interval
-            return outwardProgress >= AppConfig.shared.departureConfirmationMinProgress
-                && tripDistance >= AppConfig.shared.departureConfirmationMinProgress
+            // Missing speed / stale Motion must not veto clear GPS progress.
+            // Without either corroboration, require displacement beyond both
+            // fixes' accuracy envelope using the existing drift configuration.
+            if !isMovingBySensor && !hasReportedMovement {
+                guard previousCandidate.speed < 0 || location.speed < 0 else { return false }
+            }
+            let requiredProgress = isMovingBySensor || hasReportedMovement
+                ? AppConfig.shared.departureConfirmationMinProgress
+                : max(AppConfig.shared.departureConfirmationMinProgress,
+                      max(previousCandidate.horizontalAccuracy, location.horizontalAccuracy)
+                        * AppConfig.shared.departureDriftResistantRatio)
+            return outwardProgress >= requiredProgress
+                && tripDistance >= requiredProgress
                 && averageSpeed >= AppConfig.shared.departureConfirmationMinAverageSpeed
         }
 
@@ -3328,10 +3431,11 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
         to location: CLLocation,
         isSamePlace: Bool
     ) -> Bool {
-        guard !isSamePlace else { return false }
-        guard location.horizontalAccuracy >= 0,
+        guard location.horizontalAccuracy > 0,
               location.horizontalAccuracy < AppConfig.shared.departureAccuracyThreshold else { return false }
-        return location.distance(from: startLoc) > AppConfig.shared.departureDistanceThreshold
+        if hasPromptAutomaticDepartureEvidence(location, from: startLoc) { return true }
+        return !isSamePlace
+            && location.distance(from: startLoc) > AppConfig.shared.departureDistanceThreshold
     }
 
     /// Reuse an overlapping persisted stay after a provisional anchor was
@@ -3555,6 +3659,8 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
     // MARK: - Region Monitoring for Immediate Wakeup
     
     func applyLocationAccuracyMode() {
+        stationaryProbeTask?.cancel()
+        stationaryProbeTask = nil
         let modeRaw = UserDefaults.standard.string(forKey: LocationAccuracyMode.userDefaultsKey) ?? LocationAccuracyMode.automatic.rawValue
         let mode = LocationAccuracyMode(rawValue: modeRaw) ?? .automatic
         let wasAutomaticStationaryLowPower = isUsingAutomaticStationaryLowPower
@@ -4838,7 +4944,20 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
         UserDefaults.standard.set(todayTotalPointsCount, forKey: "points_total_count")
     }
 
+    nonisolated static func mergingRestoredLocations(_ restored: [CLLocation], live: [CLLocation]) -> [CLLocation] {
+        var byTimestamp: [Date: CLLocation] = [:]
+        for point in restored { byTimestamp[point.timestamp] = point }
+        for point in live { byTimestamp[point.timestamp] = point }
+        return byTimestamp.values.sorted { $0.timestamp < $1.timestamp }
+    }
+
     func loadPointsFromStore() async {
+        storeLoadRevision += 1
+        let loadRevision = storeLoadRevision
+        let liveRevisionAtStart = locationUpdateRevision
+        let savedWatermarkAtStart = lastRawLocationSaveTimestamp
+        await RawLocationStore.shared.waitForPendingWrites()
+        guard loadRevision == storeLoadRevision else { return }
         let now = Date()
         let today = Calendar.current.startOfDay(for: now)
         let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: today)!
@@ -4875,18 +4994,38 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
             return (todayPoints, recent, nil, 0.0)
         }.value
         
-        let todayPoints = result.0
-        let recent = result.1
-        let lastLocInFile = recent.last
-        
-        // 2. 回到主线程更新 UI 状态
+        guard loadRevision == storeLoadRevision else { return }
+        // Writes can still be queued while the disk snapshot is read. Merge the
+        // accepted in-memory samples off main, retrying only the merge if a fix
+        // arrives during it; never replace them with an older file snapshot.
+        while true {
+            let revision = locationUpdateRevision
+            let liveToday = allTodayPoints
+            let liveRecent = trackingPoints
+            let merged = await Task.detached(priority: .utility) {
+                (Self.mergingRestoredLocations(result.0, live: liveToday.filter {
+                     $0.timestamp >= today && $0.timestamp > savedWatermarkAtStart
+                 }),
+                 Self.mergingRestoredLocations(result.1, live: liveRecent.filter {
+                     $0.timestamp >= now.addingTimeInterval(-24 * 3600)
+                         && $0.timestamp > savedWatermarkAtStart
+                 }))
+            }.value
+            guard loadRevision == storeLoadRevision else { return }
+            guard revision == locationUpdateRevision else { continue }
+            allTodayPoints = merged.0
+            todayTotalPointsCount = merged.0.count
+            trackingPoints = merged.1
+            break
+        }
+        let lastLocInFile = result.1.last
+
+        // Cached history cannot reset the watchdog or undo a live departure.
         await MainActor.run {
-            self.allTodayPoints = todayPoints
-            self.todayTotalPointsCount = todayPoints.count
-            self.trackingPoints = recent
-            
-            if let last = lastLocInFile {
-                self.lastUpdateTime = last.timestamp
+            guard loadRevision == self.storeLoadRevision else { return }
+            if self.locationUpdateRevision == liveRevisionAtStart,
+               let last = lastLocInFile,
+               self.lastLocation.map({ $0.timestamp < last.timestamp }) ?? true {
                 self.lastLocation = last
                 
                 // 仅当文件中的停留时长明显长于当前内存中的时长时才执行 healing
@@ -4906,7 +5045,7 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
                 )
                 fetchDescriptor.fetchLimit = 1
                 if let lastFp = try? context.fetch(fetchDescriptor).first {
-                    self.lastProcessedTimestamp = lastFp.endTime
+                    self.lastProcessedTimestamp = max(self.lastProcessedTimestamp ?? .distantPast, lastFp.endTime)
                 }
             }
             
@@ -5933,7 +6072,39 @@ enum CurrentLiveActivitySettings {
 final class CurrentLiveActivityManager {
     static let shared = CurrentLiveActivityManager()
     private static let layoutSessionPrefix = "current-layout-v3-"
-    private static let lastKnownKindKey = "currentLiveActivityLastKnownKind"
+    private static let recoveryEpisodeKey = "currentLiveActivityRecoveryEpisode"
+    struct RecoveryNotificationState {
+        var submittedEpisode: String?
+        private(set) var pendingEpisode: String?
+        private var lastAttemptEpisode: String?
+        private var lastAttemptAt = Date.distantPast
+
+        init(submittedEpisode: String? = nil) {
+            self.submittedEpisode = submittedEpisode
+        }
+
+        mutating func begin(_ episode: String, now: Date = Date()) -> Bool {
+            guard pendingEpisode == nil, submittedEpisode != episode else { return false }
+            if lastAttemptEpisode == episode,
+               now.timeIntervalSince(lastAttemptAt) < AppConfig.shared.liveActivityRecoveryRetryInterval {
+                return false
+            }
+            lastAttemptEpisode = episode
+            lastAttemptAt = now
+            pendingEpisode = episode
+            return true
+        }
+
+        mutating func complete(_ episode: String, submitted: Bool) {
+            guard pendingEpisode == episode else { return }
+            pendingEpisode = nil
+            if submitted { submittedEpisode = episode }
+        }
+    }
+
+    private var recoveryNotificationState = RecoveryNotificationState(
+        submittedEpisode: UserDefaults.standard.string(forKey: CurrentLiveActivityManager.recoveryEpisodeKey)
+    )
 
     private struct TodaySummary: Sendable {
         var placeKeys: Set<String>
@@ -5998,13 +6169,23 @@ final class CurrentLiveActivityManager {
     }
 
     func notifyIfMissingForConfirmedMovement() {
-        guard CurrentLiveActivitySettings.isEnabled(for: .transport) else { return }
-        // This notification is solely a background recovery fallback. In the
-        // foreground (including every development build launch), ActivityKit
-        // can be reconciled directly and a system notification is both noisy
-        // and misleading. Cached startup fixes are filtered by the caller too.
-        guard UIApplication.shared.applicationState == .background else { return }
+        notifyIfMissingForCurrentState()
+    }
 
+    nonisolated static func recoveryEpisode(kind: CurrentTrackingActivityKind, startedAt: Date) -> String {
+        "\(kind.rawValue):\(startedAt.timeIntervalSince1970)"
+    }
+
+    /// Both the confirmed-departure callback and normal reconciliation use one
+    /// recovery path. A previously published kind does not prove that an
+    /// activity is still visible, or that a notification was ever submitted.
+    private func notifyIfMissingForCurrentState() {
+        let manager = LocationManager.shared
+        guard manager.isTracking,
+              UIApplication.shared.applicationState == .background,
+              let startedAt = manager.currentStatusStartedAt else { return }
+        let kind: CurrentTrackingActivityKind = manager.isCurrentlyMoving ? .transport : .footprint
+        guard CurrentLiveActivitySettings.isEnabled(for: kind) else { return }
         let canDisplayActivities = ActivityAuthorizationInfo().areActivitiesEnabled
         let hasDisplayableActivity = canDisplayActivities
             && Activity<CurrentTrackingActivityAttributes>.activities.contains {
@@ -6012,14 +6193,20 @@ final class CurrentLiveActivityManager {
                     && ($0.activityState == .active || $0.activityState == .stale)
             }
         guard !hasDisplayableActivity else { return }
-
-        // Mark the transition before the normal refresh runs so its fallback
-        // path cannot enqueue the same immediate notification a second time.
-        UserDefaults.standard.set(
-            CurrentTrackingActivityKind.transport.rawValue,
-            forKey: Self.lastKnownKindKey
-        )
-        NotificationManager.shared.sendLiveActivityRecoveryNotification(isMoving: true)
+        let episode = Self.recoveryEpisode(kind: kind, startedAt: startedAt)
+        guard recoveryNotificationState.begin(episode) else { return }
+        let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "LiveActivityRecoveryNotification", expirationHandler: nil)
+        NotificationManager.shared.sendLiveActivityRecoveryNotification(isMoving: kind == .transport) { [weak self] submitted in
+            Task { @MainActor in
+                if submitted {
+                    UserDefaults.standard.set(episode, forKey: Self.recoveryEpisodeKey)
+                }
+                self?.recoveryNotificationState.complete(episode, submitted: submitted)
+                if backgroundTask != .invalid {
+                    UIApplication.shared.endBackgroundTask(backgroundTask)
+                }
+            }
+        }
     }
 
     private func enqueueUpdate(
@@ -6085,16 +6272,7 @@ final class CurrentLiveActivityManager {
                 await endAll()
                 return
             }
-            let defaults = UserDefaults.standard
-            let previousKind = defaults.string(forKey: Self.lastKnownKindKey)
-            let kindChanged = previousKind.map { $0 != currentKind.rawValue }
-                ?? (currentKind == .transport)
-            if kindChanged {
-                NotificationManager.shared.sendLiveActivityRecoveryNotification(
-                    isMoving: currentKind == .transport
-                )
-            }
-            defaults.set(currentKind.rawValue, forKey: Self.lastKnownKindKey)
+            notifyIfMissingForCurrentState()
             for activity in activeActivities {
                 await activity.end(nil, dismissalPolicy: .immediate)
             }
@@ -6203,10 +6381,12 @@ final class CurrentLiveActivityManager {
                 existingActivity = activity
             } catch {
                 print("[CurrentLiveActivity] request failed: \(error)")
+                // State/assets resolution can cross the foreground -> background
+                // boundary. Use the same recovery path if creation lost that race.
+                notifyIfMissingForCurrentState()
                 return
             }
         }
-        UserDefaults.standard.set(state.kind.rawValue, forKey: Self.lastKnownKindKey)
         lastState = state
 
         let movedEnough = lastMapLocation.map { location.distance(from: $0) >= 100 } ?? true

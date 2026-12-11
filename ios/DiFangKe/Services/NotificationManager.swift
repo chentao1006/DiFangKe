@@ -389,9 +389,10 @@ class NotificationManager {
     /// ActivityKit can't create a replacement Live Activity during an ordinary
     /// background location wake. Notify only when a confirmed tracking-state
     /// transition needs the user to reopen the app and restore it.
-    func sendLiveActivityRecoveryNotification(isMoving: Bool) {
+    func sendLiveActivityRecoveryNotification(isMoving: Bool, completion: @escaping (Bool) -> Void) {
         let kind: CurrentTrackingActivityKind = isMoving ? .transport : .footprint
         guard CurrentLiveActivitySettings.isEnabled(for: kind) else {
+            completion(false)
             return
         }
 
@@ -408,17 +409,31 @@ class NotificationManager {
             content: content,
             trigger: nil
         )
-        UNUserNotificationCenter.current().add(request) { error in
-            if let error {
-                print("Failed to send Live Activity recovery notification: \(error)")
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            guard settings.authorizationStatus == .authorized
+                || settings.authorizationStatus == .provisional
+                || settings.authorizationStatus == .ephemeral else {
+                print("[CurrentLiveActivity] Recovery notification unavailable: authorization=\(settings.authorizationStatus.rawValue)")
+                completion(false)
                 return
             }
-            // The app may have become active while UserNotifications was
-            // asynchronously adding this immediate request. Clear it after the
-            // add completes as well, otherwise it can race the active callback.
-            Task { @MainActor in
-                guard UIApplication.shared.applicationState == .active else { return }
-                self.removeLiveActivityRecoveryNotification()
+            center.add(request) { error in
+                if let error {
+                    print("Failed to send Live Activity recovery notification: \(error)")
+                    completion(false)
+                    return
+                }
+                // Foreground reconciliation owns recovery once the app opens.
+                // A removed prompt must not be persisted as a successful one.
+                Task { @MainActor in
+                    if UIApplication.shared.applicationState == .active {
+                        self.removeLiveActivityRecoveryNotification()
+                        completion(false)
+                    } else {
+                        completion(true)
+                    }
+                }
             }
         }
     }
