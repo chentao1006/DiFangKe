@@ -7,6 +7,63 @@ import XCTest
 
 @MainActor
 final class ManualFootprintBoundaryRegressionTests: XCTestCase {
+    func testShortStayRejectsSingleDriftAndReturnButAcceptsContinuedDeparture() {
+        let now = Date()
+        func fix(_ latitude: Double, _ time: Date, speed: Double = 3) -> CLLocation {
+            CLLocation(coordinate: .init(latitude: latitude, longitude: 121.4737), altitude: 0,
+                       horizontalAccuracy: 10, verticalAccuracy: 10, course: 0, speed: speed, timestamp: time)
+        }
+        let anchor = fix(31.2304, now.addingTimeInterval(-180), speed: 0)
+        let drift = fix(31.2324, now)
+        let returned = fix(31.2304, now.addingTimeInterval(12), speed: 0)
+        let continued = fix(31.2330, now.addingTimeInterval(12))
+        XCTAssertFalse(LocationManager.hasConfirmedDeparture(from: anchor, to: drift,
+            isSamePlace: false, isMovingBySensor: true, now: now))
+        XCTAssertFalse(LocationManager.hasConfirmedDeparture(from: anchor, to: returned,
+            isSamePlace: false, isMovingBySensor: false, previousCandidate: drift, now: returned.timestamp))
+        XCTAssertTrue(LocationManager.hasConfirmedDeparture(from: anchor, to: continued,
+            isSamePlace: false, isMovingBySensor: true, previousCandidate: drift, now: continued.timestamp))
+    }
+
+    func testCurrentSpeedRejectsStaleAndStationaryFixesEvenWithCachedAverage() {
+        let now = Date()
+        func fix(_ time: Date, speed: Double) -> CLLocation {
+            CLLocation(coordinate: .init(latitude: 31.2304, longitude: 121.4737), altitude: 0,
+                       horizontalAccuracy: 10, verticalAccuracy: 10, course: 0, speed: speed, timestamp: time)
+        }
+        let first = fix(now.addingTimeInterval(-600), speed: 3)
+        for last in [fix(now, speed: 0), fix(now.addingTimeInterval(
+            -AppConfig.shared.currentLocationFreshnessThreshold - 1), speed: 3)] {
+            XCTAssertNil(WatchSyncManager.currentMovementAverageSpeed(persistedAverageSpeed: 12.2,
+                locations: [first, last], movingStartedAt: first.timestamp, now: now, isCurrentlyMoving: true))
+        }
+        XCTAssertNil(WatchSyncManager.currentMovementAverageSpeed(persistedAverageSpeed: 12.2,
+            locations: [], movingStartedAt: nil, now: now, isCurrentlyMoving: true))
+    }
+
+    func testAutomaticLiveStayExtendsSameRecordWithoutInventingRawPoints() throws {
+        let context = ModelContext(try makeContainer())
+        let now = Calendar.current.startOfDay(for: Date()).addingTimeInterval(18 * 3600 + 52 * 60)
+        let start = now.addingTimeInterval(-17 * 60)
+        let end = start.addingTimeInterval(3 * 60)
+        let coordinate = CLLocationCoordinate2D(latitude: 25.09975, longitude: 102.73702)
+        let stay = Footprint(date: start, startTime: start, endTime: end,
+            footprintLocations: [coordinate], locationHash: "stay", duration: 180)
+        context.insert(stay)
+        let id = stay.footprintID
+        let anchor = CLLocation(coordinate: coordinate, altitude: 0, horizontalAccuracy: 10,
+            verticalAccuracy: 10, timestamp: start)
+        let current = CLLocation(coordinate: coordinate, altitude: 0, horizontalAccuracy: 10,
+            verticalAccuracy: 10, timestamp: end)
+        XCTAssertTrue(PersistentTimelineBuilder.continueLiveStay(anchor: anchor, current: current,
+            now: now, rawPoints: [anchor, current], context: context))
+        XCTAssertEqual(stay.footprintID, id)
+        XCTAssertEqual(stay.endTime, now)
+        XCTAssertEqual(stay.duration, 17 * 60)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Footprint>()), 1)
+        XCTAssertEqual(stay.footprintLocations.count, 1)
+    }
+
     func testTransportSplitsAutoExtendedActivityButPreservesFixedManualTime() async throws {
         for extendable in [true, false] {
             let context = ModelContext(try makeContainer())
@@ -729,6 +786,22 @@ final class ManualFootprintBoundaryRegressionTests: XCTestCase {
         XCTAssertEqual(merged.last?.coordinate.latitude, latest.coordinate.latitude)
     }
 
+    func testBackgroundRefreshRequiresFreshAccurateObservation() {
+        let requestedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        func point(_ seconds: Double, accuracy: Double = 10) -> CLLocation {
+            CLLocation(coordinate: CLLocationCoordinate2D(latitude: 25.099831, longitude: 102.737087),
+                       altitude: 0, horizontalAccuracy: accuracy, verticalAccuracy: 10,
+                       timestamp: requestedAt.addingTimeInterval(seconds))
+        }
+        XCTAssertFalse(LocationManager.isBackgroundSample(point(-3600), requestedAt: requestedAt))
+        XCTAssertFalse(LocationManager.isBackgroundSample(point(-1), requestedAt: requestedAt))
+        XCTAssertFalse(LocationManager.isBackgroundSample(point(1, accuracy: -1), requestedAt: requestedAt))
+        XCTAssertFalse(LocationManager.isBackgroundSample(point(1, accuracy: AppConfig.shared.maxGPSAccuracyFilter + 1), requestedAt: requestedAt))
+        XCTAssertFalse(LocationManager.isBackgroundSample(point(1), requestedAt: nil))
+        // A newly measured identical coordinate still satisfies background sampling.
+        XCTAssertTrue(LocationManager.isBackgroundSample(point(1), requestedAt: requestedAt))
+    }
+
     func testStationarySamplingKeepsNormalFilteringAndBoundsProbeWindow() {
         XCTAssertGreaterThan(AppConfig.shared.automaticStationaryWatchDistanceFilter, 0)
         XCTAssertGreaterThan(AppConfig.shared.stationaryLocationProbeDuration, 0)
@@ -1192,6 +1265,61 @@ final class ManualFootprintBoundaryRegressionTests: XCTestCase {
         XCTAssertTrue(PersistentTimelineBuilder.isConfirmedStayCluster(Array(arrival.suffix(2))))
         XCTAssertFalse(PersistentTimelineBuilder.isConfirmedStayCluster([point(0, speed: 0), point(duration - 1, speed: 0)]))
         XCTAssertTrue(PersistentTimelineBuilder.isConfirmedStayCluster([point(0, speed: -1), point(duration, speed: -1)]))
+    }
+
+    func testDormantStayEndsAtLinkedDepartureRatherThanLastHeartbeat() async throws {
+        for boundary in ["none", "noGapPoints", "activityEdited", "manual", "ignoredStay", "transport", "movement"] {
+            let context = ModelContext(try makeContainer())
+            let day = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: 1_800_000_000))
+            func time(_ hour: Int, _ minute: Int) -> Date {
+                day.addingTimeInterval(Double(hour * 3600 + minute * 60))
+            }
+            let home = CLLocationCoordinate2D(latitude: 25.01, longitude: 102.70)
+            let start = time(17, 45)
+            let heartbeat = time(18, 2)
+            let departure = time(21, 27)
+            let arrival = time(22, 0)
+            let stay = Footprint(date: day, startTime: start, endTime: heartbeat,
+                                 footprintLocations: [home], locationHash: "stay", duration: 17 * 60,
+                                 status: boundary == "manual" || boundary == "activityEdited" ? .manual : .confirmed)
+            stay.allowsAutomaticDurationExtension = boundary == "activityEdited"
+            context.insert(stay)
+            let route = [
+                CodableCoordinate(lat: home.latitude, lon: home.longitude, timestamp: heartbeat,
+                                  isSyntheticPadding: true, isStableStayBoundary: true),
+                CodableCoordinate(lat: 25.02, lon: 102.70, timestamp: departure),
+                CodableCoordinate(lat: 25.12, lon: 102.74, timestamp: arrival)
+            ]
+            let trip = TransportRecord(day: day, startTime: departure, endTime: arrival,
+                                       typeRaw: TransportType.bicycle.rawValue, distance: 13300,
+                                       averageSpeed: 6, pointsData: try JSONEncoder().encode(route))
+            context.insert(trip)
+            if boundary == "ignoredStay" {
+                context.insert(Footprint(date: day, startTime: time(19, 0), endTime: time(20, 0),
+                                         footprintLocations: [home], locationHash: "ignored", duration: 3600, status: .ignored))
+            } else if boundary == "transport" {
+                context.insert(TransportRecord(day: day, startTime: time(19, 0), endTime: time(20, 0),
+                                               typeRaw: TransportType.bicycle.rawValue, distance: 1000,
+                                               averageSpeed: 2, pointsData: Data()))
+            }
+            var raw = [CLLocation(coordinate: home, altitude: 0, horizontalAccuracy: 10,
+                                  verticalAccuracy: 10, timestamp: heartbeat)]
+            if boundary == "noGapPoints" {
+                raw = []
+            } else if boundary == "movement" {
+                raw.append(CLLocation(coordinate: CLLocationCoordinate2D(latitude: 25.05, longitude: 102.70),
+                                      altitude: 0, horizontalAccuracy: 10, verticalAccuracy: 10, timestamp: time(20, 0)))
+            }
+            let shouldExtend = boundary == "none" || boundary == "noGapPoints" || boundary == "activityEdited"
+            for _ in 0..<2 {
+                await PersistentTimelineBuilder.snapTransportsToFootprints(for: day, in: context, allRawPoints: raw)
+                XCTAssertEqual(stay.endTime, shouldExtend ? departure : heartbeat, boundary)
+                XCTAssertEqual(stay.duration, shouldExtend ? 222 * 60 : 17 * 60, boundary)
+                XCTAssertEqual(trip.startTime, departure)
+                XCTAssertEqual(trip.endTime, arrival)
+                XCTAssertEqual(try context.fetchCount(FetchDescriptor<Footprint>()), boundary == "ignoredStay" ? 2 : 1)
+            }
+        }
     }
 
     func testSparseStationaryStayMergesAcrossLongSilenceButPreservesBoundaries() async throws {

@@ -3143,11 +3143,12 @@ struct HistoryStatisticsView: View {
         }
         return reviewAvailableYears?.values ?? reviewDerived.availableYears
     }
+    @Environment(\.isLandscapePhone) private var isLandscapePhone
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var duoHeatmapWidth: CGFloat = 0
 
-    private var usesWideReviewLayout: Bool { horizontalSizeClass == .regular }
+    private var usesWideReviewLayout: Bool { horizontalSizeClass == .regular || isLandscapePhone }
 
     var body: some View {
         Group {
@@ -3749,7 +3750,7 @@ struct HistoryStatisticsView: View {
             LazyVGrid(
                 columns: Array(
                     repeating: GridItem(.flexible(), spacing: 12, alignment: .top),
-                    count: usesWideReviewLayout ? 4 : 2
+                    count: horizontalSizeClass == .regular ? 4 : 2
                 ),
                 spacing: 12
             ) {

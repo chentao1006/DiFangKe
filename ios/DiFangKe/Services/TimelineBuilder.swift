@@ -1923,6 +1923,23 @@ class PersistentTimelineBuilder {
         let isHoldingStationaryStay: Bool
     }
 
+#if !WIDGET_EXTENSION
+    /// The phone's current stay and the persisted row use one continuation path.
+    static func continueLiveStay(anchor: CLLocation, current: CLLocation, now: Date,
+                                 rawPoints: [CLLocation], context: ModelContext) -> Bool {
+        guard now.timeIntervalSince(anchor.timestamp) >= AppConfig.shared.stayDurationThreshold,
+              let footprint = WatchSyncManager.currentStayFootprint(
+                in: context, anchor: anchor, placeID: nil, now: now,
+                distanceThreshold: AppConfig.shared.stayDistanceThreshold
+              ) else { return false }
+        // This is a duration boundary, never a synthetic raw GPS sample.
+        let boundary = TimelineBuilder.locationWithTimestamp(from: current, timestamp: now)
+        return Footprint.continueCurrentEditedStay(footprint, anchor: anchor, current: boundary,
+                                                   rawPoints: rawPoints, context: context,
+                                                   holdingStationaryStay: true, now: now)
+    }
+
+#endif
     /// Background half of syncDay. Keep uncommitted generated records out of
     /// the UI's context and the persistent store while HealthKit/geocoding
     /// suspends this operation. Pending inserts remain visible to fetches in
@@ -2069,27 +2086,15 @@ class PersistentTimelineBuilder {
                 LiveTrackingSnapshot(
                     potentialStopStartLocation: LocationManager.shared.potentialStopStartLocation,
                     lastLocation: LocationManager.shared.lastLocation,
-                    isHoldingStationaryStay: LocationManager.shared.isHoldingStationaryStay
+                    isHoldingStationaryStay: LocationManager.shared.isTracking && !LocationManager.shared.isCurrentlyMoving
                 )
             }
         }
-        if isToday, let liveState,
+        if isToday, let liveState, liveState.isHoldingStationaryStay,
            let anchor = liveState.potentialStopStartLocation,
-           let current = (liveState.lastLocation ?? allRawPoints.last).map({ observed in
-               if liveState.isHoldingStationaryStay &&
-                   Date().timeIntervalSince(observed.timestamp) >= 30 * 60 {
-                   return CLLocation(latitude: observed.coordinate.latitude,
-                                     longitude: observed.coordinate.longitude)
-               }
-               return observed
-           }),
-           let edited = allFps.filter({ $0.status == .manual && $0.endTime >= anchor.timestamp })
-                .max(by: { $0.endTime < $1.endTime }),
-           Footprint.continueCurrentEditedStay(
-               edited, anchor: anchor, current: current,
-               rawPoints: allRawPoints, context: context,
-               holdingStationaryStay: liveState.isHoldingStationaryStay
-           ) {
+           let current = liveState.lastLocation ?? allRawPoints.last,
+           continueLiveStay(anchor: anchor, current: current, now: Date(),
+                            rawPoints: allRawPoints, context: context) {
             allFps = (try? context.fetch(fpDesc)) ?? []
             sortedRanges = allFps.map { TimeRange(start: $0.startTime, end: $0.endTime) } +
                 allTps.map { TimeRange(start: $0.startTime, end: $0.endTime) }
@@ -2783,7 +2788,7 @@ class PersistentTimelineBuilder {
         }.value
     }
     
-    private static func snapTransportsToFootprints(for date: Date, in context: ModelContext, allRawPoints: [CLLocation] = []) async {
+    static func snapTransportsToFootprints(for date: Date, in context: ModelContext, allRawPoints: [CLLocation] = []) async {
         let calendar = Calendar.current
         let startOfDay = calendar.startOfDay(for: date)
         let endOfDay = calendar.date(byAdding: .day, value: 1, to: startOfDay)!
@@ -2791,14 +2796,16 @@ class PersistentTimelineBuilder {
         let allPlaces = (try? context.fetch(FetchDescriptor<Place>())) ?? []
         
         let fpDesc = FetchDescriptor<Footprint>(predicate: #Predicate {
-            $0.startTime < endOfDay && $0.endTime > startOfDay && $0.statusValue != "ignored"
+            $0.startTime < endOfDay && $0.endTime > startOfDay
         }, sortBy: [SortDescriptor(\.startTime)])
-        let fps = (try? context.fetch(fpDesc)) ?? []
+        guard let allFootprints = try? context.fetch(fpDesc) else { return }
+        let fps = allFootprints.filter { $0.status != .ignored }
         
         let tpDesc = FetchDescriptor<TransportRecord>(predicate: #Predicate {
             $0.startTime < endOfDay && $0.endTime > startOfDay && $0.statusRaw != "ignored"
         }, sortBy: [SortDescriptor(\.startTime)])
-        let tps = (try? context.fetch(tpDesc)) ?? []
+        guard let tps = try? context.fetch(tpDesc) else { return }
+        let deletedRanges = fetchDeletedTransportRanges(from: startOfDay, to: endOfDay, in: context)
         
         for tp in tps {
             guard tp.manualTypeRaw == nil else { continue }
@@ -2826,6 +2833,20 @@ class PersistentTimelineBuilder {
                         tp.startLocation = locName
                     }
                     alignedPreviousFootprint = prevFp
+                    // The same origin link that anchors the route also closes
+                    // the ongoing stay. A sparse heartbeat is an observation,
+                    // not a departure boundary; keep the trip's inferred time.
+                    if calendar.isDate(prevFp.startTime, inSameDayAs: tp.startTime),
+                       !allFootprints.contains(where: {
+                           $0.footprintID != prevFp.footprintID
+                               && $0.startTime < tp.startTime && $0.endTime > prevFp.endTime
+                       }),
+                       !overlapsDeletedTransportOverride(start: prevFp.endTime, end: tp.startTime, deletedRanges: deletedRanges),
+                       canContinueStayUntilDeparture(prevFp, departure: tp.startTime,
+                                                     route: decodedPoints, rawPoints: allRawPoints) {
+                        prevFp.endTime = tp.startTime
+                        prevFp.duration = prevFp.endTime.timeIntervalSince(prevFp.startTime)
+                    }
                     changed = true
                 }
             }
@@ -2905,6 +2926,28 @@ class PersistentTimelineBuilder {
         }
     }
     
+    /// Extend an established automatic stay only when the departing route is
+    /// linked to that stay and the intervening samples contain no journey.
+    /// Synthetic origin padding establishes the link, never the trip's time.
+    static func canContinueStayUntilDeparture(
+        _ footprint: Footprint, departure: Date,
+        route: [CodableCoordinate], rawPoints: [CLLocation]
+    ) -> Bool {
+        guard (footprint.status != .manual || footprint.allowsAutomaticDurationExtension),
+              footprint.status != .ignored,
+              departure > footprint.endTime,
+              footprint.endTime.timeIntervalSince(footprint.startTime) >= AppConfig.shared.stayDurationThreshold,
+              let origin = route.first,
+              origin.isStableStayBoundary == true || origin.isSyntheticPadding != true else { return false }
+        let center = CLLocation(latitude: footprint.latitude, longitude: footprint.longitude)
+        let originLocation = CLLocation(latitude: origin.lat, longitude: origin.lon)
+        guard originLocation.distance(from: center) < AppConfig.shared.stayDistanceThreshold,
+              route.contains(where: { $0.isSyntheticPadding != true && $0.timestamp != nil }) else { return false }
+        let gapPoints = TimelineBuilder.extractPoints(from: rawPoints, start: footprint.endTime, end: departure)
+        let stay = TimelineBuilder.convertToFootprintLite(footprint)
+        return !TimelineBuilder.hasSignificantMovement(between: stay, and: stay, points: gapPoints)
+    }
+
     private static func repairedTransportRoute(from rawPoints: [CLLocation], start: Date, end: Date, previousFootprint: Footprint?) -> [CLLocation] {
         guard end > start else { return [] }
         var route = rawPoints.filter { point in
@@ -4884,9 +4927,22 @@ extension PersistentTimelineBuilder {
 /// Serializes day synchronizations off the main actor. Previously every
 /// syncDay ran on the main actor; one background job at a time keeps the same
 /// ordering guarantees between days while the per-day lock stays in syncDay.
-private actor SyncDayWorker {
+actor SyncDayWorker {
     static let shared = SyncDayWorker()
     private var tail: Task<Bool, Never>?
+
+    func refreshStay(_ operation: @escaping @Sendable () -> (CLLocation?, Bool)) async -> (CLLocation?, Bool) {
+        let previous = tail
+        let job = Task.detached(priority: .utility) {
+            _ = await previous?.value
+            return operation()
+        }
+        tail = Task {
+            let result = await job.value
+            return result.1
+        }
+        return await job.value
+    }
 
     func run(date: Date, container: ModelContainer, runConsolidation: Bool) async -> Bool {
         let previous = tail

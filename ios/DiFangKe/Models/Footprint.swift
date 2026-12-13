@@ -436,8 +436,9 @@ final class Footprint {
     }
     #endif
 
-    /// A time-edited stay may keep growing only when the phone's current stay
-    /// began before its edited end and observed points prove we never left.
+    /// Automatic and edited stays share the same continuity and boundary checks.
+    /// Continue automatic and edited stays through the same boundary checks.
+    /// The current stay anchor must overlap the record being extended.
     /// Absorb an automatic same-place fragment created after that edit while
     /// preserving the manual record's start, activity, address and identity.
     @discardableResult
@@ -447,13 +448,15 @@ final class Footprint {
         current: CLLocation,
         rawPoints: [CLLocation],
         context: ModelContext,
-        holdingStationaryStay: Bool = false
+        holdingStationaryStay: Bool = false,
+        now: Date = Date()
     ) -> Bool {
-        guard manual.status == .manual,
+        guard manual.status != .ignored,
               Calendar.current.isDateInToday(manual.endTime),
               anchor.timestamp <= manual.endTime,
               current.timestamp >= manual.endTime,
               !manual.footprintLocations.isEmpty else { return false }
+        let mayExtendHeldStay = manual.status != .manual || manual.allowsAutomaticDurationExtension
         let center = CLLocation(latitude: manual.latitude, longitude: manual.longitude)
         let radius = AppConfig.shared.stayDistanceThreshold
         guard center.distance(from: anchor) < radius,
@@ -463,14 +466,23 @@ final class Footprint {
         // min(start, end) - 5 min or starting at/after end - 5 min, and trips
         // ending after the (only ever growing) manual end. Fetch just those.
         let initialEnd = manual.endTime
+        defer {
+            if manual.endTime != initialEnd {
+                manual.duration = manual.endTime.timeIntervalSince(manual.startTime)
+            }
+        }
+        let stayStart = manual.startTime
         let stayEndLowerBound = min(manual.startTime, initialEnd).addingTimeInterval(-5 * 60)
         let stayStartLowerBound = initialEnd.addingTimeInterval(-5 * 60)
         let allStays = (try? context.fetch(FetchDescriptor<Footprint>(predicate: #Predicate {
             $0.endTime >= stayEndLowerBound || $0.startTime >= stayStartLowerBound
         }))) ?? []
         let allTransports = (try? context.fetch(FetchDescriptor<TransportRecord>(predicate: #Predicate {
-            $0.statusRaw != "ignored" && $0.endTime > initialEnd
+            $0.statusRaw != "ignored" && $0.endTime > stayStart
         }))) ?? []
+        guard !allTransports.contains(where: {
+            $0.startTime > stayStart && $0.endTime <= initialEnd
+        }) else { return false }
         let ownID = manual.footprintID
         // A later manual stay is an explicit split/visit boundary.
         guard !allStays.contains(where: {
@@ -502,7 +514,7 @@ final class Footprint {
             center.distance(from: CLLocation(latitude: $0.latitude, longitude: $0.longitude)) < radius
         }
         guard observedContinuation || adjacentAutomaticStay ||
-              (holdingStationaryStay && manual.allowsAutomaticDurationExtension) else { return false }
+              (holdingStationaryStay && mayExtendHeldStay) else { return false }
 
         var absorbedIDs = Set<UUID>()
         while let next = allStays.filter({
@@ -511,7 +523,7 @@ final class Footprint {
             $0.startTime >= manual.endTime.addingTimeInterval(-60) &&
             $0.startTime <= manual.endTime.addingTimeInterval(successorGap)
         }).min(by: { $0.startTime < $1.startTime }) {
-            guard next.endTime <= min(Date(), current.timestamp.addingTimeInterval(60)),
+            guard next.endTime <= min(now, current.timestamp.addingTimeInterval(60)),
                   center.distance(from: CLLocation(latitude: next.latitude, longitude: next.longitude)) < radius,
                   !allStays.contains(where: {
                       $0.footprintID != ownID && $0.footprintID != next.footprintID &&
@@ -539,7 +551,6 @@ final class Footprint {
         guard let latest = continuation.last(where: { center.distance(from: $0) < radius })?.timestamp else {
             let wasExtendable = manual.allowsAutomaticDurationExtension
             manual.allowsAutomaticDurationExtension = true
-            let now = Date()
             if holdingStationaryStay && !allStays.contains(where: {
                 $0.footprintID != ownID && !absorbedIDs.contains($0.footprintID) &&
                 $0.status != .ignored && $0.startTime < now && $0.endTime > manual.endTime
@@ -562,8 +573,7 @@ final class Footprint {
             manual.endTime = latest
             changed = true
         }
-        let now = Date()
-        if holdingStationaryStay && manual.allowsAutomaticDurationExtension &&
+        if holdingStationaryStay && mayExtendHeldStay &&
             !allStays.contains(where: {
                 $0.footprintID != ownID && !absorbedIDs.contains($0.footprintID) &&
                 $0.status != .ignored && $0.startTime < now && $0.endTime > manual.endTime

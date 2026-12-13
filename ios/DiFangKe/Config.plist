@@ -657,6 +657,9 @@
     <!-- 停留探测取消位移过滤的最长执行窗口（秒），保持停留精度，不提升至 Best -->
     <key>STATIONARY_LOCATION_PROBE_DURATION</key>
     <real>30</real>
+    <!-- 当前停留状态及持久化时长刷新间隔（秒），仅在进程可执行时刷新 -->
+    <key>CURRENT_STAY_REFRESH_INTERVAL</key>
+    <real>60</real>
     <!-- 同次停留/出行实时活动恢复通知提交失败后的重试间隔（秒） -->
     <key>LIVE_ACTIVITY_RECOVERY_RETRY_INTERVAL</key>
     <real>60</real>

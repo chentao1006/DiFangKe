@@ -176,47 +176,40 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         // 立即调度下一次，保持周期性唤醒
         scheduleBackgroundRefresh()
         
-        task.expirationHandler = {
-            print("[AppDelegate] BGAppRefreshTask expired.")
-        }
-        
-        let isTrackingEnabled = UserDefaults.standard.object(forKey: "isTrackingEnabled") as? Bool ?? true
-        if isTrackingEnabled {
-            Task { @MainActor in
-                // 确保定位服务仍然活跃
-                LocationManager.shared.ensureSignificantMonitoringActive()
-                
-                // 如果定位更新已停止（系统可能在极端内存压力下停止），重新启动
-                if !LocationManager.shared.isTracking {
-                    print("[AppDelegate] Tracking was stopped, restarting...")
-                    LocationManager.shared.startTracking()
-                }
-                LocationManager.shared.sampleStationaryLocationIfNeeded()
-                LocationManager.shared.checkLiveActivity(forceContentUpdate: true)
-                if NotificationManager.shared.isDailySummaryPreparationDue {
-                    await LocationManager.shared.triggerNotificationSummaryRefresh(prepareAI: true)?.value
-                }
-                
-                // 已在追踪中的标准定位会话不需要每次 BG refresh 再次启动。
-                // 重复 startUpdatingLocation 会把静止状态拉回活跃定位，造成
-                // 额外耗电；若会话实际丢失，上面的 isTracking 分支会恢复它。
+        let work = Task { @MainActor in
+            let manager = LocationManager.shared
+            let isTrackingEnabled = UserDefaults.standard.object(forKey: "isTrackingEnabled") as? Bool ?? true
+            var recorded = !isTrackingEnabled
+            if isTrackingEnabled {
+                manager.ensureSignificantMonitoringActive()
+                if !manager.isTracking { manager.startTracking() }
+                // Do not release the system's execution opportunity until a
+                // fresh fix is written, or the bounded probe fails/expires.
+                recorded = await manager.recordBackgroundLocationSample()
+                manager.checkLiveActivity(forceContentUpdate: true)
+            }
+            guard !Task.isCancelled else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            if NotificationManager.shared.isDailySummaryPreparationDue {
+                await manager.triggerNotificationSummaryRefresh(prepareAI: true)?.value
+            }
+            if isTrackingEnabled, !Task.isCancelled {
                 await WidgetDataSyncManager.shared.syncTodayOnly()
                 await WidgetDataSyncManager.shared.syncRecentHistoryIfNeeded()
                 WatchSyncManager.shared.syncHourlyIfNeeded()
                 TripScanManager.shared.scanIfNeeded()
-                
-                task.setTaskCompleted(success: true)
             }
-        } else {
-            Task { @MainActor in
-                if NotificationManager.shared.isDailySummaryPreparationDue {
-                    await LocationManager.shared.triggerNotificationSummaryRefresh(prepareAI: true)?.value
-                }
-                task.setTaskCompleted(success: true)
-            }
+            task.setTaskCompleted(success: recorded && !Task.isCancelled)
+        }
+        task.expirationHandler = {
+            print("[AppDelegate] BGAppRefreshTask expired.")
+            work.cancel()
         }
     }
     
+
     // MARK: - 应用生命周期
 
     func applicationDidBecomeActive(_ application: UIApplication) {

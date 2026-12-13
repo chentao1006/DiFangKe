@@ -2140,9 +2140,9 @@ struct TransportModalView: View {
                                 .buttonStyle(.plain)
                                 
                                 // 交通工具选择器
-                                Menu {
+                                SelectionPopover {
                                     ForEach(TransportType.allCases, id: \.self) { type in
-                                        Button {
+                                        SelectedMenuOption(selected: displayType == type) {
                                             saveChoice(type)
                                         } label: {
                                             Label(type.localizedName, systemImage: type.sfSymbol)

@@ -413,6 +413,7 @@ struct FootprintCardView: View {
             .buttonStyle(.plain)
             .popover(item: $activityPickerPresentation) { presentation in
                 StableActivityPickerPopover(
+                    selectedValue: presentation.selectedValue,
                     suggestedItems: presentation.suggestedItems,
                     allItems: presentation.allItems,
                     onSelect: applyActivityType
@@ -655,7 +656,7 @@ struct FootprintCardView: View {
         let suggestedItems = getSuggestedActivities(includeFallback: false).map {
             StableActivityPickerItem(id: $0.id, name: $0.name, icon: $0.icon)
         }
-        activityPickerPresentation = ActivityPickerPresentation(suggestedItems: suggestedItems, allItems: allItems)
+        activityPickerPresentation = ActivityPickerPresentation(selectedValue: footprint.activityTypeValue, suggestedItems: suggestedItems, allItems: allItems)
     }
 
     private func applyActivityType(_ id: UUID?) {

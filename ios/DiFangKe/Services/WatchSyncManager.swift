@@ -766,23 +766,27 @@ final class WatchSyncManager: NSObject, @preconcurrency WCSessionDelegate {
         now: Date,
         isCurrentlyMoving: Bool
     ) -> Double? {
-        guard isCurrentlyMoving else { return nil }
+        guard isCurrentlyMoving, let movingStartedAt else { return nil }
+        let route = locations
+            .filter { location in
+                location.timestamp <= now
+                    && location.timestamp >= movingStartedAt
+                    && location.horizontalAccuracy > 0
+                    && location.horizontalAccuracy <= AppConfig.shared.habitAnalysisAccuracyThreshold
+                    && CLLocationCoordinate2DIsValid(location.coordinate)
+            }
+            .sorted { $0.timestamp < $1.timestamp }
+        guard let first = route.first,
+              let last = route.last,
+              route.count >= 2,
+              now.timeIntervalSince(last.timestamp) < AppConfig.shared.currentLocationFreshnessThreshold,
+              last.speed < 0 || last.speed >= AppConfig.shared.stationaryDwellSpeed else { return nil }
         if let persistedAverageSpeed,
            persistedAverageSpeed.isFinite,
            persistedAverageSpeed > 0 {
             return persistedAverageSpeed
         }
 
-        let route = locations
-            .filter { location in
-                location.timestamp <= now
-                    && (movingStartedAt.map { location.timestamp >= $0 } ?? true)
-                    && CLLocationCoordinate2DIsValid(location.coordinate)
-            }
-            .sorted { $0.timestamp < $1.timestamp }
-        guard let first = route.first,
-              let last = route.last,
-              route.count >= 2 else { return nil }
         let duration = last.timestamp.timeIntervalSince(first.timestamp)
         guard duration > 0 else { return nil }
         let speed = TimelineBuilder.calculateDistance(route) / duration

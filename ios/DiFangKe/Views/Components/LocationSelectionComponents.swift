@@ -271,13 +271,78 @@ struct StableActivityPickerItem: Identifiable, Equatable {
 
 /// Present the snapshot itself so a popover cannot capture pre-tap empty arrays.
 struct ActivityPickerPresentation: Identifiable {
+    let selectedValue: String?
     let id = UUID()
     let suggestedItems: [StableActivityPickerItem]
     let allItems: [StableActivityPickerItem]
 }
 
-struct StableActivityPickerPopover: View {
+func activityOptionSelected(_ value: String?, id: UUID? = nil, name: String? = nil) -> Bool {
+    guard let id else { return value?.isEmpty ?? true }
+    return value == id.uuidString || (name != nil && value == name)
+}
+
+struct SelectionPopover<Content: View, Trigger: View>: View {
+    @ViewBuilder let content: () -> Content
+    @ViewBuilder let label: () -> Trigger
+    @State private var presented = false
+
+    var body: some View {
+        Button { presented = true } label: { label() }
+            .popover(isPresented: $presented) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        content()
+                    }
+                    .padding(.vertical, 8)
+                }
+                .frame(width: 300)
+                .frame(idealHeight: 480, maxHeight: 480)
+                .presentationCompactAdaptation(.popover)
+            }
+    }
+}
+
+private struct SelectionRow<Content: View>: View {
+    let selected: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        HStack(spacing: 8) {
+            content()
+            if selected {
+                Spacer(minLength: 0)
+                Image(systemName: "checkmark").accessibilityHidden(true)
+            }
+        }
+        .font(.body)
+        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+        .padding(.horizontal, 28)
+    }
+}
+
+struct SelectedMenuOption<Content: View>: View {
+    let selected: Bool
+    let action: () -> Void
+    @ViewBuilder let label: () -> Content
     @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        Button {
+            dismiss()
+            action()
+        } label: {
+            SelectionRow(selected: selected) { label() }
+                .foregroundStyle(.primary)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+struct StableActivityPickerPopover: View {
+    let selectedValue: String?
 
     private let horizontalContentPadding: CGFloat = 28
 
@@ -289,9 +354,8 @@ struct StableActivityPickerPopover: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                pickerButton(title: "无", icon: "circle.slash") {
+                pickerButton(title: "无", icon: "circle.slash", selected: activityOptionSelected(selectedValue)) {
                     onSelect(nil)
-                    dismiss()
                 }
 
                 if !suggestedItems.isEmpty {
@@ -300,10 +364,7 @@ struct StableActivityPickerPopover: View {
                     // Keep repeated activity IDs in separate section view trees.
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(suggestedItems) { item in
-                            pickerButton(title: item.name, icon: item.icon) {
-                                onSelect(item.id)
-                                dismiss()
-                            }
+                            activityButton(item)
                         }
                     }
                 }
@@ -316,10 +377,7 @@ struct StableActivityPickerPopover: View {
                     sectionTitle("所有活动")
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(allItems) { item in
-                            pickerButton(title: item.name, icon: item.icon) {
-                                onSelect(item.id)
-                                dismiss()
-                            }
+                            activityButton(item)
                         }
                     }
                 }
@@ -327,7 +385,6 @@ struct StableActivityPickerPopover: View {
                 if let onAdd {
                     sectionDivider
                     pickerButton(title: "添加活动类型", icon: "plus") {
-                        dismiss()
                         onAdd()
                     }
                 }
@@ -368,27 +425,25 @@ struct StableActivityPickerPopover: View {
             .padding(.horizontal, horizontalContentPadding)
     }
 
-    private func pickerButton(title: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: icon)
-                    .frame(width: 28)
-
-                Text(title)
-            }
-                .font(.body)
-                .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-                .padding(.horizontal, horizontalContentPadding)
-                .contentShape(Rectangle())
+    private func activityButton(_ item: StableActivityPickerItem) -> some View {
+        pickerButton(title: item.name, icon: item.icon,
+                     selected: activityOptionSelected(selectedValue, id: item.id, name: item.name)) {
+            onSelect(item.id)
         }
-        .buttonStyle(.plain)
+    }
+
+    private func pickerButton(title: String, icon: String, selected: Bool = false, action: @escaping () -> Void) -> some View {
+        SelectedMenuOption(selected: selected, action: action) {
+            Image(systemName: icon).frame(width: 28)
+            Text(title)
+        }
     }
 }
 
 // MARK: - Location Selection Components (Shared)
 
 struct SuggestionsMenu<Label: View>: View {
+    let selectedName: String?
     let locationManager: LocationManager
     let coordinate: CLLocationCoordinate2D?
     let forOngoing: Bool
@@ -420,6 +475,8 @@ struct SuggestionsMenu<Label: View>: View {
 
     private func makePresentation() -> LocationSuggestionsPresentation {
         LocationSuggestionsPresentation(
+            selectedName: selectedName,
+            selectedPlaceID: forOngoing ? locationManager.matchedPlace?.placeID : footprint?.placeID,
             coordinate: coordinate,
             onSearchRequested: onSearchRequested,
             onSelect: { suggestion in
@@ -447,26 +504,24 @@ private struct LocationSuggestionsPopover: View {
     let locationManager: LocationManager
     let presentation: LocationSuggestionsPresentation
 
+    @State private var selectedID: UUID?
     @State private var suggestions: [LocationSuggestion] = []
     @State private var hasLoaded = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                selectionButton("搜索其他地点...") {
+                selectionButton("搜索其他地点...", icon: "magnifyingglass") {
                     dismiss()
                     presentation.onSearchRequested()
                 }
                 Divider().padding(.vertical, 4)
-                if !hasLoaded {
-                    Text("正在寻找附近地点...")
-                        .foregroundStyle(.secondary)
-                } else if suggestions.isEmpty {
-                    Text("未发现附近建议")
+                if !hasLoaded || suggestions.isEmpty {
+                    selectionLabel(hasLoaded ? Text("未发现附近建议") : Text("正在寻找附近地点..."))
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(suggestions) { suggestion in
-                        selectionButton(suggestion.name) {
+                        selectionButton(suggestion.name, selected: suggestion.id == selectedID) {
                             dismiss()
                             presentation.onSelect(suggestion)
                         }
@@ -485,27 +540,44 @@ private struct LocationSuggestionsPopover: View {
             }
             let results = await locationManager.fetchNearbySuggestions(at: coordinate)
             guard !Task.isCancelled else { return }
+            let placeID = presentation.selectedPlaceID
+            let name = presentation.selectedName
+            let match = await Task.detached { () -> UUID? in
+                if let placeID, let exact = results.first(where: { $0.placeID == placeID && $0.name == name }) {
+                    return exact.id
+                }
+                return results.first { $0.name == name && ($0.placeID == nil || placeID == nil) }?.id
+            }.value
+            guard !Task.isCancelled else { return }
+            selectedID = match
             suggestions = results
             hasLoaded = true
         }
     }
 
-    private func selectionButton(_ title: String, action: @escaping () -> Void) -> some View {
+    private func selectionLabel(_ label: Text, icon: String? = nil, selected: Bool = false) -> some View {
+        SelectionRow(selected: selected) {
+            if let icon { Image(systemName: icon).accessibilityHidden(true) }
+            label
+        }
+            .padding(.vertical, 6)
+    }
+
+    private func selectionButton(_ title: String, icon: String? = nil, selected: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title)
-                .font(.body)
+            selectionLabel(Text(title), icon: icon, selected: selected)
                 .foregroundStyle(.primary)
-                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-                .padding(.horizontal, 28)
-                .padding(.vertical, 6)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
 private struct LocationSuggestionsPresentation: Identifiable {
     let id = UUID()
+    let selectedName: String?
+    let selectedPlaceID: UUID?
     let coordinate: CLLocationCoordinate2D?
     let onSearchRequested: () -> Void
     let onSelect: (LocationSuggestion) -> Void

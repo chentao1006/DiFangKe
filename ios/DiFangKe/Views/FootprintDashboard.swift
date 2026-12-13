@@ -1042,9 +1042,9 @@ struct DashboardSummarySheet: View {
                         if forSharing {
                             transportIcon.frame(width: 44, height: 44)
                         } else {
-                            Menu {
+                            SelectionPopover {
                                 ForEach(TransportType.allCases, id: \.self) { type in
-                                    Button { chosenType = type; saved = false } label: {
+                                    SelectedMenuOption(selected: (chosenType ?? summary.transport) == type) { chosenType = type; saved = false } label: {
                                         Label(type.localizedName, systemImage: type.sfSymbol)
                                     }
                                 }

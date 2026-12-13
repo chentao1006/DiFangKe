@@ -527,6 +527,10 @@ class AppConfig {
     var lowPowerDepartureDistanceFloor: Double { double(forKey: "LOW_POWER_DEPARTURE_DISTANCE_FLOOR") }
     var lowPowerDepartureAccuracyRatio: Double { double(forKey: "LOW_POWER_DEPARTURE_ACCURACY_RATIO") }
 
+    var currentStayRefreshInterval: Double {
+        double(forKey: "CURRENT_STAY_REFRESH_INTERVAL")
+    }
+
     var liveActivityRecoveryRetryInterval: Double {
         double(forKey: "LIVE_ACTIVITY_RECOVERY_RETRY_INTERVAL")
     }

@@ -583,8 +583,11 @@ struct TimelineScene<Content: View>: View {
     }
 
     private func focusMapOnCurrentLocation() {
-        guard let region = currentLocationMapRegion() else { return }
-        moveMapCamera(to: region, animated: true)
+        lockedMapCameraTask?.cancel()
+        lockedMapCameraTask = Task { @MainActor in
+            guard let region = await currentLocationMapRegion(), !Task.isCancelled else { return }
+            moveMapCamera(to: region, animated: true)
+        }
     }
 
     private func handleMapInteraction(_ interaction: DFKMapView.MapInteractionType) {
@@ -1873,13 +1876,17 @@ struct TimelineScene<Content: View>: View {
 
     private func applyFootprintCamera(rect: MKMapRect, footprintID: UUID, animated: Bool) {
         let baseRegion = MKCoordinateRegion(rect)
-        let targetRegion = adjustedMapRegion(baseRegion)
-        renderedSelectedFootprintID = footprintID
-        renderedMapRegion = targetRegion
-        displayedMapRegion = targetRegion
-        // Commit the destination once and let MapKit animate the camera.
-        withAnimation(animated ? .easeInOut(duration: 0.35) : nil) {
-            cameraPosition = .region(targetRegion)
+        footprintFocusTask?.cancel()
+        footprintFocusTask = Task { @MainActor in
+            let targetRegion = await adjustedMapRegion(baseRegion)
+            guard !Task.isCancelled, selectedFootprint?.footprintID == footprintID else { return }
+            renderedSelectedFootprintID = footprintID
+            renderedMapRegion = targetRegion
+            displayedMapRegion = targetRegion
+            // Commit the destination once and let MapKit animate the camera.
+            withAnimation(.easeInOut(duration: 0.35)) {
+                cameraPosition = .region(targetRegion)
+            }
         }
     }
 
@@ -1914,14 +1921,14 @@ struct TimelineScene<Content: View>: View {
         if oldValue == collapsedDetent, newValue == .medium {
             mapInteractionLockedVisibleDates = nil
             if let source = displayedMapRegion ?? renderedMapRegion {
-                animateMapCameraForDetent(to: mediumDetentMapRegion(fitting: source))
+                reframeMapForDetent(source, from: .collapsed, to: .medium)
             }
             return
         }
         if oldValue == .medium, newValue == collapsedDetent {
             lockVisibleTimelineMapForInteraction()
             if let source = displayedMapRegion ?? renderedMapRegion {
-                animateMapCameraForDetent(to: collapsedMapRegion(fromMediumCamera: source))
+                reframeMapForDetent(source, from: .medium, to: .collapsed)
             }
             return
         }
@@ -2800,11 +2807,12 @@ struct TimelineScene<Content: View>: View {
 
         lockedMapCameraTask?.cancel()
         guard !items.isEmpty else {
-            guard let region = currentLocationMapRegion() else {
-                renderedMapRegion = nil
-                return
+            lockedMapCameraTask = Task { @MainActor in
+                let region = await currentLocationMapRegion()
+                guard !Task.isCancelled else { return }
+                guard let region else { renderedMapRegion = nil; return }
+                moveMapCamera(to: region, animated: animated)
             }
-            moveMapCamera(to: region, animated: animated)
             return
         }
 
@@ -2816,10 +2824,9 @@ struct TimelineScene<Content: View>: View {
                 Self.cameraBoundingRegion(for: sources, mode: mode)
             }.value
             guard !Task.isCancelled else { return }
-            guard let region = adjustedMapRegion(fromBoundingRegion: boundingRegion) else {
-                renderedMapRegion = nil
-                return
-            }
+            let region = await adjustedMapRegion(fromBoundingRegion: boundingRegion)
+            guard !Task.isCancelled else { return }
+            guard let region else { renderedMapRegion = nil; return }
             moveMapCamera(to: region, animated: animated)
         }
     }
@@ -2876,7 +2883,8 @@ struct TimelineScene<Content: View>: View {
                 renderedCameraItemIDs = []
                 renderedMapDetentKey = currentMapDetentKey
 
-                let region = currentLocationMapRegion()
+                let region = await currentLocationMapRegion()
+                guard !Task.isCancelled else { return }
                 if let region {
                     if shouldUpdateMapRegion(to: region) {
                         moveMapCamera(to: region, animated: true)
@@ -2912,7 +2920,8 @@ struct TimelineScene<Content: View>: View {
                     Self.cameraBoundingRegion(for: sources, mode: mode)
                 }.value
                 guard !Task.isCancelled else { return }
-                targetRegion = adjustedMapRegion(fromBoundingRegion: boundingRegion)
+                targetRegion = await adjustedMapRegion(fromBoundingRegion: boundingRegion)
+                guard !Task.isCancelled else { return }
             }
 
             renderedMapItemIDs = mapItemIDs
@@ -3208,9 +3217,12 @@ struct TimelineScene<Content: View>: View {
         }
     }
 
-    private func currentLocationMapRegion() -> MKCoordinateRegion? {
+    private func currentLocationMapRegion() async -> MKCoordinateRegion? {
         guard let coordinate = locationManager.lastLocation?.coordinate ?? locationManager.potentialStopStartLocation?.coordinate else { return nil }
-        return adjustedMapRegion(for: [coordinate])
+        let region = await Task.detached(priority: .userInitiated) {
+            [coordinate].boundingRegion(paddingFactor: 1.4)
+        }.value
+        return await adjustedMapRegion(fromBoundingRegion: region)
     }
 
     private var currentMapDetentKey: String {
@@ -3219,70 +3231,78 @@ struct TimelineScene<Content: View>: View {
         return "collapsed"
     }
 
-    private func adjustedMapRegion(for coordinates: [CLLocationCoordinate2D]) -> MKCoordinateRegion? {
-        adjustedMapRegion(fromBoundingRegion: coordinates.boundingRegion(paddingFactor: 1.4))
-    }
-
-    /// Main-actor half of camera fitting: validates a bounding region computed
-    /// off main and applies the current detent's framing.
-    private func adjustedMapRegion(fromBoundingRegion region: MKCoordinateRegion?) -> MKCoordinateRegion? {
+    private func adjustedMapRegion(fromBoundingRegion region: MKCoordinateRegion?) async -> MKCoordinateRegion? {
         guard let region, isRenderableMapRegion(region) else { return nil }
-        return adjustedMapRegion(region)
+        return await adjustedMapRegion(region)
     }
 
-    private func adjustedMapRegion(_ region: MKCoordinateRegion) -> MKCoordinateRegion {
-        guard !isSideBySide, timelineDetent == .medium else { return region }
-        let adjustedRegion = mediumDetentMapRegion(fitting: region)
-        return isRenderableMapRegion(adjustedRegion) ? adjustedRegion : region
+    private func adjustedMapRegion(_ region: MKCoordinateRegion) async -> MKCoordinateRegion {
+        guard !isSideBySide else { return region }
+        let mode = currentMapCameraMode
+        guard mode != .expanded else { return region }
+        let viewport = mapViewportSize
+        let bottomInset = collapsedPlaybackInset
+        let mediumRange = mediumMapVisibleVerticalRange
+        let adjusted = await Task.detached(priority: .userInitiated) {
+            Self.frameMapRegion(region, mode: mode, viewport: viewport,
+                                bottomInset: bottomInset, mediumRange: mediumRange)
+        }.value
+        return isRenderableMapRegion(adjusted) ? adjusted : region
     }
 
-    private func mediumDetentMapRegion(fitting region: MKCoordinateRegion) -> MKCoordinateRegion {
-        let targetTopFraction = Double(mediumMapVisibleVerticalRange.lowerBound)
-        let targetBottomFraction = Double(mediumMapVisibleVerticalRange.upperBound)
-        let visibleFraction = targetBottomFraction - targetTopFraction
-        let targetCenterFraction = (targetTopFraction + targetBottomFraction) / 2
-        let fullMapAspectRatio = mapViewportSize.height > 1 && mapViewportSize.width > 1
-            ? mapViewportSize.height / mapViewportSize.width
-            : 2.15
-        let longitudeDrivenLatitudeDelta = region.span.longitudeDelta
-            * cos(region.center.latitude * .pi / 180)
-            * fullMapAspectRatio
-        let latitudeDelta = min(
-            max(region.span.latitudeDelta / visibleFraction, longitudeDrivenLatitudeDelta),
-            170
-        )
-        let centerLatitude = region.center.latitude
-            - (0.5 - targetCenterFraction) * latitudeDelta
+    private func reframeMapForDetent(_ region: MKCoordinateRegion,
+                                     from sourceMode: TimelineMapCameraMode,
+                                     to targetMode: TimelineMapCameraMode) {
+        lockedMapCameraTask?.cancel()
+        let viewport = mapViewportSize
+        let bottomInset = collapsedPlaybackInset
+        let mediumRange = mediumMapVisibleVerticalRange
+        lockedMapCameraTask = Task { @MainActor in
+            let target = await Task.detached(priority: .userInitiated) {
+                let range = Self.visibleMapRange(mode: sourceMode, viewport: viewport,
+                                                  bottomInset: bottomInset, mediumRange: mediumRange)
+                let content = MKCoordinateRegion(
+                    center: CLLocationCoordinate2D(
+                        latitude: region.center.latitude + (0.5 - (range.lowerBound + range.upperBound) / 2) * region.span.latitudeDelta,
+                        longitude: region.center.longitude),
+                    span: MKCoordinateSpan(latitudeDelta: region.span.latitudeDelta * (range.upperBound - range.lowerBound),
+                                           longitudeDelta: region.span.longitudeDelta))
+                return Self.frameMapRegion(content, mode: targetMode, viewport: viewport,
+                                            bottomInset: bottomInset, mediumRange: mediumRange)
+            }.value
+            guard !Task.isCancelled, currentMapCameraMode == targetMode else { return }
+            animateMapCameraForDetent(to: target)
+        }
+    }
 
+    nonisolated private static func visibleMapRange(mode: TimelineMapCameraMode, viewport: CGSize,
+                                                    bottomInset: CGFloat, mediumRange: ClosedRange<CGFloat>) -> ClosedRange<Double> {
+        switch mode {
+        case .medium:
+            return Double(mediumRange.lowerBound)...Double(mediumRange.upperBound)
+        case .collapsed:
+            guard viewport.height > 1 else { return 0...1 }
+            // Reuse the collapsed sheet/tab-bar clearance used by playback.
+            let bottom = max(mediumRange.upperBound, 1 - bottomInset / viewport.height)
+            return Double(mediumRange.lowerBound)...Double(bottom)
+        case .expanded:
+            return 0...1
+        }
+    }
+
+    nonisolated private static func frameMapRegion(_ region: MKCoordinateRegion, mode: TimelineMapCameraMode,
+                                                   viewport: CGSize, bottomInset: CGFloat,
+                                                   mediumRange: ClosedRange<CGFloat>) -> MKCoordinateRegion {
+        let range = visibleMapRange(mode: mode, viewport: viewport, bottomInset: bottomInset, mediumRange: mediumRange)
+        let visibleFraction = range.upperBound - range.lowerBound
+        let centerFraction = (range.lowerBound + range.upperBound) / 2
+        let aspect = viewport.height > 1 && viewport.width > 1 ? viewport.height / viewport.width : 2.15
+        let latitudeDelta = min(max(region.span.latitudeDelta / visibleFraction,
+                                    region.span.longitudeDelta * cos(region.center.latitude * .pi / 180) * aspect), 170)
         return MKCoordinateRegion(
-            center: CLLocationCoordinate2D(
-                latitude: centerLatitude,
-                longitude: region.center.longitude
-            ),
-            span: MKCoordinateSpan(
-                latitudeDelta: latitudeDelta,
-                longitudeDelta: region.span.longitudeDelta
-            )
-        )
-    }
-
-    private func collapsedMapRegion(fromMediumCamera region: MKCoordinateRegion) -> MKCoordinateRegion {
-        let targetTopFraction = Double(mediumMapVisibleVerticalRange.lowerBound)
-        let targetBottomFraction = Double(mediumMapVisibleVerticalRange.upperBound)
-        let visibleFraction = targetBottomFraction - targetTopFraction
-        let targetCenterFraction = (targetTopFraction + targetBottomFraction) / 2
-
-        return MKCoordinateRegion(
-            center: CLLocationCoordinate2D(
-                latitude: region.center.latitude
-                    + (0.5 - targetCenterFraction) * region.span.latitudeDelta,
-                longitude: region.center.longitude
-            ),
-            span: MKCoordinateSpan(
-                latitudeDelta: region.span.latitudeDelta * visibleFraction,
-                longitudeDelta: region.span.longitudeDelta
-            )
-        )
+            center: CLLocationCoordinate2D(latitude: region.center.latitude - (0.5 - centerFraction) * latitudeDelta,
+                                            longitude: region.center.longitude),
+            span: MKCoordinateSpan(latitudeDelta: latitudeDelta, longitudeDelta: region.span.longitudeDelta))
     }
 
 }
@@ -6934,15 +6954,16 @@ private struct ContinuousTimelineRow: View {
                     .buttonStyle(.plain)
                     .popover(item: $activityPickerPresentation) { presentation in
                         StableActivityPickerPopover(
+                            selectedValue: presentation.selectedValue,
                             suggestedItems: presentation.suggestedItems,
                             allItems: presentation.allItems,
                             onSelect: applyActivityType
                         )
                     }
                 } else if case .transport(let transport) = item {
-                    Menu {
+                    SelectionPopover {
                         ForEach(TransportType.allCases, id: \.self) { type in
-                            Button {
+                            SelectedMenuOption(selected: transport.currentType == type) {
                                 onSetTransportType(transport, type)
                             } label: {
                                 Label(type.localizedName, systemImage: type.icon)
@@ -7170,7 +7191,7 @@ private struct ContinuousTimelineRow: View {
         let suggestedItems = suggestions.compactMap { suggestion in
             allItems.first { $0.id == suggestion.id }
         }
-        activityPickerPresentation = ActivityPickerPresentation(suggestedItems: suggestedItems, allItems: allItems)
+        activityPickerPresentation = ActivityPickerPresentation(selectedValue: footprint.activityTypeValue, suggestedItems: suggestedItems, allItems: allItems)
     }
 
     private func applyActivityType(_ id: UUID?) {
@@ -7687,7 +7708,7 @@ private struct CurrentStayTimelineCard: View {
             }
             VStack(alignment: .leading, spacing: 6) {
                 if canSelectOngoingPlace {
-                    SuggestionsMenu(
+                    SuggestionsMenu(selectedName: resolvedPlaceName,
                         locationManager: locationManager,
                         coordinate: ongoingSelectionCoordinate,
                         forOngoing: true

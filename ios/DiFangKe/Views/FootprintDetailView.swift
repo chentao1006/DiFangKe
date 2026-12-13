@@ -709,6 +709,7 @@ extension FootprintModalView {
             .buttonStyle(.plain)
             .popover(item: $activityPickerPresentation) { presentation in
                 StableActivityPickerPopover(
+                    selectedValue: presentation.selectedValue,
                     suggestedItems: presentation.suggestedItems,
                     allItems: presentation.allItems,
                     onSelect: applyActivityType,
@@ -728,7 +729,7 @@ extension FootprintModalView {
                     .frame(maxWidth: .infinity)
             }
 
-            SuggestionsMenu(locationManager: locationManager, coordinate: CLLocationCoordinate2D(latitude: footprint.latitude, longitude: footprint.longitude), forOngoing: false, footprint: footprint, isDraft: isDraft) {
+            SuggestionsMenu(selectedName: displayPlaceText, locationManager: locationManager, coordinate: CLLocationCoordinate2D(latitude: footprint.latitude, longitude: footprint.longitude), forOngoing: false, footprint: footprint, isDraft: isDraft) {
                 showingSearchSheet = true
             } onSelectionApplied: {
                 markFootprintChanged()
@@ -861,7 +862,7 @@ extension FootprintModalView {
         let suggestedItems = getSuggestedActivities(includeFallback: false).map {
             StableActivityPickerItem(id: $0.id, name: $0.name, icon: $0.icon)
         }
-        activityPickerPresentation = ActivityPickerPresentation(suggestedItems: suggestedItems, allItems: allItems)
+        activityPickerPresentation = ActivityPickerPresentation(selectedValue: footprint.activityTypeValue, suggestedItems: suggestedItems, allItems: allItems)
     }
 
     private func applyActivityType(_ id: UUID?) {
@@ -2001,8 +2002,8 @@ private struct SplitPreviewFootprintCard: View {
     @Binding var activityTypeValue: String?
 
     var body: some View {
-        Menu {
-            Button {
+        SelectionPopover {
+            SelectedMenuOption(selected: activityOptionSelected(activityTypeValue)) {
                 activityTypeValue = nil
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
             } label: {
@@ -2010,7 +2011,7 @@ private struct SplitPreviewFootprintCard: View {
             }
 
             ForEach(activities) { type in
-                Button {
+                SelectedMenuOption(selected: activityOptionSelected(activityTypeValue, id: type.id, name: type.name)) {
                     activityTypeValue = type.id.uuidString
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 } label: {

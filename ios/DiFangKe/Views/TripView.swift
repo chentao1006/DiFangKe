@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 
 struct TripView: View {
     var isActive = true
+    @Environment(\.isLandscapePhone) private var isLandscapePhone
     @Environment(\.usesWideDuoLayout) private var usesWideDuoLayout
     @Environment(\.modelContext) private var context
     @Query(sort: \Trip.plannedStartDay, order: .reverse) private var trips: [Trip]
@@ -77,7 +78,7 @@ struct TripView: View {
     private var tripGridColumns: [GridItem] {
         Array(
             repeating: GridItem(.flexible(), spacing: 14, alignment: .top),
-            count: UIDevice.current.userInterfaceIdiom == .pad ? 3 : (usesWideDuoLayout ? 2 : 1)
+            count: UIDevice.current.userInterfaceIdiom == .pad ? 3 : (usesWideDuoLayout || isLandscapePhone ? 2 : 1)
         )
     }
 
@@ -3706,7 +3707,7 @@ private struct TripActivityTypePicker: View {
                 guard let id = UUID(uuidString: style.id) else { return nil }
                 return StableActivityPickerItem(id: id, name: style.name, icon: style.icon)
             }
-            presentation = ActivityPickerPresentation(suggestedItems: [], allItems: items)
+            presentation = ActivityPickerPresentation(selectedValue: selection, suggestedItems: [], allItems: items)
         } label: {
             HStack(spacing: 12) {
                 Text(selected?.name ?? prompt)
@@ -3726,6 +3727,7 @@ private struct TripActivityTypePicker: View {
         .accessibilityValue(selected?.name ?? "未设置")
         .popover(item: $presentation) { value in
             StableActivityPickerPopover(
+                selectedValue: value.selectedValue,
                 suggestedItems: value.suggestedItems,
                 allItems: value.allItems,
                 onSelect: { id in
@@ -5219,6 +5221,7 @@ private struct PlannedTripDetailView: View {
         }
         .popover(item: $activityPickerPresentation) { value in
             StableActivityPickerPopover(
+                selectedValue: value.selectedValue,
                 suggestedItems: value.suggestedItems,
                 allItems: value.allItems,
                 onSelect: updatePlannedTripActivityType
@@ -5305,7 +5308,7 @@ private struct PlannedTripDetailView: View {
             guard let id = UUID(uuidString: style.id) else { return nil }
             return StableActivityPickerItem(id: id, name: style.name, icon: style.icon)
         }
-        activityPickerPresentation = ActivityPickerPresentation(suggestedItems: [], allItems: items)
+        activityPickerPresentation = ActivityPickerPresentation(selectedValue: trip.activityTypeValue, suggestedItems: [], allItems: items)
     }
 
     private func updatePlannedTripActivityType(_ id: UUID?) {
@@ -7943,14 +7946,14 @@ private struct TripPlanRouteSheet: View {
     }
 
     private var transportTypeMenu: some View {
-        Menu {
-            Button {
+        SelectionPopover {
+            SelectedMenuOption(selected: transportType == nil) {
                 selectTransportType(nil)
             } label: {
                 Label("未设置", systemImage: "minus.circle")
             }
             ForEach(TransportType.allCases, id: \.rawValue) { type in
-                Button {
+                SelectedMenuOption(selected: transportType == type) {
                     selectTransportType(type)
                 } label: {
                     Label(type.localizedName, systemImage: type.icon)
@@ -10221,6 +10224,7 @@ private struct TripDetailSheet: View {
         }
         .popover(item: $activityPickerPresentation) { value in
             StableActivityPickerPopover(
+                selectedValue: value.selectedValue,
                 suggestedItems: value.suggestedItems,
                 allItems: value.allItems,
                 onSelect: updateTripActivityType
@@ -10469,7 +10473,7 @@ private struct TripDetailSheet: View {
             guard let id = UUID(uuidString: style.id) else { return nil }
             return StableActivityPickerItem(id: id, name: style.name, icon: style.icon)
         }
-        activityPickerPresentation = ActivityPickerPresentation(suggestedItems: [], allItems: items)
+        activityPickerPresentation = ActivityPickerPresentation(selectedValue: trip.activityTypeValue, suggestedItems: [], allItems: items)
     }
     private func updateTripActivityType(_ id: UUID?) {
         trip.activityTypeValue = id?.uuidString

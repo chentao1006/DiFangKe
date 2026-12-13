@@ -771,7 +771,7 @@ struct TimelineEditView: View {
                 
                 HStack(spacing: 12) {
                     // Icon Menu
-                    Menu {
+                    SelectionPopover {
                         compactMenuContent(for: item)
                     } label: {
                         switch item {
@@ -1335,7 +1335,7 @@ struct TimelineEditView: View {
     private func compactMenuContent(for item: TimelineItem) -> some View {
         switch item {
         case .footprint(let fp):
-            Button {
+            SelectedMenuOption(selected: activityOptionSelected(fp.activityTypeValue)) {
                 withAnimation {
                     fp.setManualActivityType(nil)
                     hasStagedStructuralChanges = true
@@ -1346,7 +1346,7 @@ struct TimelineEditView: View {
             } label: { Label("无", systemImage: "circle.slash") }
             
             ForEach(allActivities) { type in
-                Button {
+                SelectedMenuOption(selected: activityOptionSelected(fp.activityTypeValue, id: type.id, name: type.name)) {
                     withAnimation {
                         fp.setManualActivityType(type.id.uuidString)
                         hasStagedStructuralChanges = true
@@ -1358,7 +1358,7 @@ struct TimelineEditView: View {
             }
         case .transport(let tp):
             ForEach(TransportType.allCases, id: \.self) { tType in
-                Button {
+                SelectedMenuOption(selected: tp.currentType == tType) {
                     withAnimation {
                         replaceItem(id: tp.id.uuidString, with: [.transport(tp.updatingType(tType))])
                         hasStagedStructuralChanges = true

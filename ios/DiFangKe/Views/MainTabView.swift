@@ -42,6 +42,7 @@ struct DisplayFoldDivision: Equatable {
 }
 
 extension EnvironmentValues {
+    @Entry var isLandscapePhone = false
     var usesWideDuoLayout: Bool { IPhoneDuo.isCurrent && horizontalSizeClass == .regular }
 
     var duoVerticalBarEdge: HorizontalEdge? {
@@ -118,8 +119,8 @@ struct MainTabView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let usesColumns = horizontalSizeClass == .regular
-                || geometry.size.width > geometry.size.height
+            let isLandscape = geometry.size.width > geometry.size.height
+            let usesColumns = horizontalSizeClass == .regular || isLandscape
             TimelineScene(
                 initialDate: initialDate,
                 isActive: selectedTab == .records,
@@ -133,10 +134,11 @@ struct MainTabView: View {
                 onRequestRecords: { selectedTab = .records },
                 onPlaybackStateChanged: { isRecordPlaybackActive = $0 }
             ) { map, records in
-                let landscapeTopInset = geometry.size.width > geometry.size.height ? geometry.safeAreaInsets.top : nil
+                let landscapeTopInset = isLandscape ? geometry.safeAreaInsets.top : nil
                 nativeTabs(records: AnyView(recordsWithBanner(map: map, records: records, usesColumns: usesColumns,
                                                               landscapeTopInset: landscapeTopInset)))
             }
+            .environment(\.isLandscapePhone, isLandscape && UIDevice.current.userInterfaceIdiom == .phone)
             .onChange(of: usesColumns, initial: true) { _, newValue in
                 usesColumnLayout = newValue
 

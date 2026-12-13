@@ -1426,6 +1426,8 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
     /// 因此不论系统回调频率如何，最多每五秒持久化一个原始点。
     private var locationUpdateRevision = 0
     private var storeLoadRevision = 0
+    private var currentStayRefreshTask: Task<Void, Never>?
+    private var lastCurrentStayRefresh = Date.distantPast
     private var lastRawLocationSaveTimestamp: Date = .distantPast
     private var lastSavedRawLocation: CLLocation?
     private var rawLocationMinimumSaveInterval: TimeInterval { AppConfig.shared.footprintMinSampleInterval }
@@ -1442,6 +1444,8 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
     private var liveActivityRefreshTimer: AnyCancellable?
     private var lastScheduledLiveActivityRefresh = Date.distantPast
     private var stationaryProbeTask: Task<Void, Never>?
+    private var backgroundSampleWaiter: CheckedContinuation<Bool, Never>?
+    private var backgroundSampleStartedAt: Date?
     private var lastStationaryProbeTime: Date = .distantPast
     private var lastStartTrackingAt: Date = .distantPast
     private var isRequestingAlwaysAuthorization = false
@@ -1535,6 +1539,15 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
     /// Motion wakes location tracking but must neither start movement nor
     /// extend its hold timer. Only the confirmed-departure path starts it;
     /// subsequent location evidence can sustain it.
+    private func scheduleMovementSettleCheck(after delay: TimeInterval) {
+        uiMovementSettleTask?.cancel()
+        uiMovementSettleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64((delay + 0.1) * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.updateUIMovementState(isMovingEvidence: false, source: "location:settled")
+        }
+    }
+
     private func updateUIMovementState(
         isMovingEvidence: Bool,
         source: String,
@@ -1555,6 +1568,8 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
                 // must not publish a new moving state during launch/resume.
                 checkLiveActivity(forceContentUpdate: true)
             }
+            // Recheck even if Motion emits no subsequent stationary callback.
+            scheduleMovementSettleCheck(after: AppConfig.shared.uiMovingHoldDuration)
             return
         }
 
@@ -1572,14 +1587,7 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
             // the configured hysteresis boundary instead of requiring another
             // sensor/location callback to happen at exactly the right time.
             let remaining = max(0, holdSeconds - elapsed)
-            uiMovementSettleTask?.cancel()
-            uiMovementSettleTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64((remaining + 0.1) * 1_000_000_000))
-                // A sensor pulse must not veto GPS-based settling. New
-                // location evidence cancels this task through the path above.
-                guard !Task.isCancelled, let self else { return }
-                self.updateUIMovementState(isMovingEvidence: false, source: "motion:settled")
-            }
+            scheduleMovementSettleCheck(after: remaining)
             return
         }
 
@@ -1639,6 +1647,7 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
                 // Keep the current Live Activity synchronized even when the
                 // footprint was produced by a background timeline rebuild.
                 self?.reconcileContinuousStayStart()
+                self?.refreshCurrentStayState()
                 self?.checkLiveActivity(forceContentUpdate: true)
             }
             .store(in: &cancellables)
@@ -1710,7 +1719,7 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
         print("🚀 Status change detected! Forcing high accuracy boost...")
         let startsNewBoost = isUsingAutomaticStationaryLowPower || Date() >= departureBoostEndTime
         isUsingAutomaticStationaryLowPower = false
-        finishStationaryDepartureProbe()
+        if backgroundSampleWaiter == nil { finishStationaryDepartureProbe() }
         if startsNewBoost {
             stationaryLocationWindow.removeAll()
             stationaryLowPowerAnchor = nil
@@ -1952,6 +1961,7 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
             .autoconnect()
             .sink { [weak self] now in
                 guard let self, self.isTracking else { return }
+                self.refreshCurrentStayState()
                 let interval: TimeInterval = self.uiIsMoving ? 60 : 5 * 60
                 guard now.timeIntervalSince(self.lastScheduledLiveActivityRefresh) >= interval else { return }
                 self.lastScheduledLiveActivityRefresh = now
@@ -2025,28 +2035,57 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
         }
     }
 
-    private func finishStationaryDepartureProbe() {
+    private func finishStationaryDepartureProbe(persisted: Bool = false) {
         stationaryProbeTask?.cancel()
         stationaryProbeTask = nil
-        guard isTracking, currentLocationAccuracyMode == .automatic,
-              isUsingAutomaticStationaryLowPower else { return }
-        applyAutomaticStationaryDepartureWatchSettings()
+        let waiter = backgroundSampleWaiter
+        backgroundSampleWaiter = nil
+        backgroundSampleStartedAt = nil
+        // Restore the currently selected mode, not the mode at probe start:
+        // a departure or a settings change may have happened while waiting.
+        if isTracking { applyLocationAccuracyMode() }
+        waiter?.resume(returning: persisted)
     }
 
-    private func requestStationaryDepartureProbeIfNeeded(now: Date, lastUpdateGap: TimeInterval) {
-        guard isTracking, isAuthorized,
-              currentLocationAccuracyMode == .automatic,
-              isUsingAutomaticStationaryLowPower else { return }
-        guard stationaryProbeTask == nil,
-              lastUpdateGap >= AppConfig.shared.rawStationaryHeartbeatInterval,
-              now.timeIntervalSince(lastStationaryProbeTime)
-                >= AppConfig.shared.stationaryLocationSampleInterval else { return }
+    func recordBackgroundLocationSample() async -> Bool {
+        guard isTracking, isAuthorized, backgroundSampleWaiter == nil else { return false }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else { continuation.resume(returning: false); return }
+                finishStationaryDepartureProbe()
+                // Install only after the previous probe has restored its mode.
+                backgroundSampleWaiter = continuation
+                backgroundSampleStartedAt = Date()
+                requestStationaryDepartureProbeIfNeeded(now: Date(), lastUpdateGap: .infinity, backgroundRefresh: true)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.finishStationaryDepartureProbe() }
+        }
+    }
+
+    nonisolated static func isBackgroundSample(_ location: CLLocation, requestedAt: Date?) -> Bool {
+        guard let requestedAt else { return false }
+        return location.timestamp >= requestedAt
+            && location.horizontalAccuracy > 0
+            && location.horizontalAccuracy <= AppConfig.shared.maxGPSAccuracyFilter
+    }
+
+    private func requestStationaryDepartureProbeIfNeeded(now: Date, lastUpdateGap: TimeInterval, backgroundRefresh: Bool = false) {
+        guard isTracking, isAuthorized else { return }
+        if !backgroundRefresh {
+            guard currentLocationAccuracyMode == .automatic, isUsingAutomaticStationaryLowPower,
+                  lastUpdateGap >= AppConfig.shared.rawStationaryHeartbeatInterval,
+                  now.timeIntervalSince(lastStationaryProbeTime) >= AppConfig.shared.stationaryLocationSampleInterval else { return }
+        }
+        guard stationaryProbeTask == nil else { return }
         lastStationaryProbeTime = now
         ensureSignificantMonitoringActive()
         // Refresh the inexpensive continuous watch. Do not mix requestLocation
         // with an active standard session: Core Location can cancel the one-shot
         // request and report an error instead of improving departure coverage.
-        applyAutomaticStationaryDepartureWatchSettings()
+        if currentLocationAccuracyMode == .automatic, isUsingAutomaticStationaryLowPower {
+            applyAutomaticStationaryDepartureWatchSettings()
+        }
         locationManager.distanceFilter = kCLDistanceFilterNone
         stationaryProbeTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(AppConfig.shared.stationaryLocationProbeDuration * 1_000_000_000))
@@ -2057,8 +2096,8 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
         print("[LocationManager] 🧭 Brief stationary sample probe started.")
     }
 
-    /// Also called when iOS grants a background refresh opportunity: timers
-    /// do not run while the application is suspended.
+    /// Best-effort refresh while the process is runnable. BGAppRefresh uses
+    /// recordBackgroundLocationSample to wait for persistence explicitly.
     func sampleStationaryLocationIfNeeded() {
         requestStationaryDepartureProbeIfNeeded(now: Date(), lastUpdateGap: .infinity)
     }
@@ -2974,7 +3013,7 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
         // must not convince the watchdog that live delivery has recovered.
         if isFreshLocation {
             lastUpdateTime = Date()
-            if isLatestInBatch, stationaryProbeTask != nil,
+            if isLatestInBatch, stationaryProbeTask != nil, backgroundSampleWaiter == nil,
                location.horizontalAccuracy > 0,
                location.horizontalAccuracy <= AppConfig.shared.maxGPSAccuracyFilter {
                 finishStationaryDepartureProbe()
@@ -3185,7 +3224,9 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
             location.timestamp >= start && rawTimestampDelta > 0
                 && location.horizontalAccuracy <= AppConfig.shared.maxGPSAccuracyFilter
         } ?? false
-        let shouldSaveRawLocation = isDashboardSample || (!isRedundantConfirmedStationaryFix
+        let sampleRequest = backgroundSampleStartedAt
+        let isRequestedBackgroundSample = Self.isBackgroundSample(location, requestedAt: sampleRequest)
+        let shouldSaveRawLocation = isRequestedBackgroundSample || isDashboardSample || (!isRedundantConfirmedStationaryFix
             && !isRedundantStationaryFix && (lastRawLocationSaveTimestamp == .distantPast
             || rawTimestampDelta >= rawLocationMinimumSaveInterval
             || isDelayedBatchSample
@@ -3198,6 +3239,9 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
                 lastSavedRawLocation = location
             }
             RawLocationStore.shared.saveLocation(location) { [weak self] in
+                if isRequestedBackgroundSample, self?.backgroundSampleStartedAt == sampleRequest {
+                    self?.finishStationaryDepartureProbe(persisted: true)
+                }
                 // syncDay loads from RawLocationStore, so triggering it before this
                 // write completes misses exactly the newly received transition point.
                 self?.triggerTimelineSiftDebounced(
@@ -3380,50 +3424,42 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
 
         // 长时间宅家/办公后，即使 Core Motion 检测到在走路，也不能让一个室内漂移点
         // 清空停留。运动传感器只负责唤醒 GPS；普通速度的离开必须有第二个持续向外的点。
-        let stayDuration = now.timeIntervalSince(startLoc.timestamp)
-        // The early GPS wake signal must participate in recognition too. Place
-        // matching has a generous naming radius and is not a physical stay
-        // boundary. Early departures still require two progressing fixes,
-        // including after a short stay, so one indoor jump cannot close it.
-        if stayDuration > AppConfig.shared.departureLongStayDuration
-            || isSamePlace || distance <= AppConfig.shared.departureDistanceThreshold {
-            // A large indoor jump is still only one fix. Distance may wake
-            // high-accuracy tracking, but must never bypass confirmation.
-            guard let previousCandidate,
-                  isPlausibleDepartureCandidate(
-                    from: startLoc, to: previousCandidate, isSamePlace: false
-                  ) else { return false }
-            // Core Motion can remain stationary/unknown during a ride. Two
-            // accurate outward fixes with reported movement can corroborate
-            // departure without waiting for the larger drift-distance gate.
-            // Keep the same interval/progress checks for both evidence sources.
-            let hasReportedMovement = previousCandidate.speed >= AppConfig.shared.departureConfirmationMinAverageSpeed
-                && location.speed >= AppConfig.shared.departureConfirmationMinAverageSpeed
-            let interval = location.timestamp.timeIntervalSince(previousCandidate.timestamp)
-            guard interval >= AppConfig.shared.departureConfirmationMinInterval,
-                  interval <= AppConfig.shared.departureConfirmationMaxInterval else { return false }
+        // Every ordinary departure needs corroboration, including short stays
+        // outside the place-naming radius. A single jump cannot close a stay.
+        // A large indoor jump is still only one fix. Distance may wake
+        // high-accuracy tracking, but must never bypass confirmation.
+        guard let previousCandidate,
+              isPlausibleDepartureCandidate(
+                from: startLoc, to: previousCandidate, isSamePlace: false
+              ) else { return false }
+        // Core Motion can remain stationary/unknown during a ride. Two
+        // accurate outward fixes with reported movement can corroborate
+        // departure without waiting for the larger drift-distance gate.
+        // Keep the same interval/progress checks for both evidence sources.
+        let hasReportedMovement = previousCandidate.speed >= AppConfig.shared.departureConfirmationMinAverageSpeed
+            && location.speed >= AppConfig.shared.departureConfirmationMinAverageSpeed
+        let interval = location.timestamp.timeIntervalSince(previousCandidate.timestamp)
+        guard interval >= AppConfig.shared.departureConfirmationMinInterval,
+              interval <= AppConfig.shared.departureConfirmationMaxInterval else { return false }
 
-            let previousDistance = previousCandidate.distance(from: startLoc)
-            let outwardProgress = distance - previousDistance
-            let tripDistance = location.distance(from: previousCandidate)
-            let averageSpeed = tripDistance / interval
-            // Missing speed / stale Motion must not veto clear GPS progress.
-            // Without either corroboration, require displacement beyond both
-            // fixes' accuracy envelope using the existing drift configuration.
-            if !isMovingBySensor && !hasReportedMovement {
-                guard previousCandidate.speed < 0 || location.speed < 0 else { return false }
-            }
-            let requiredProgress = isMovingBySensor || hasReportedMovement
-                ? AppConfig.shared.departureConfirmationMinProgress
-                : max(AppConfig.shared.departureConfirmationMinProgress,
-                      max(previousCandidate.horizontalAccuracy, location.horizontalAccuracy)
-                        * AppConfig.shared.departureDriftResistantRatio)
-            return outwardProgress >= requiredProgress
-                && tripDistance >= requiredProgress
-                && averageSpeed >= AppConfig.shared.departureConfirmationMinAverageSpeed
+        let previousDistance = previousCandidate.distance(from: startLoc)
+        let outwardProgress = distance - previousDistance
+        let tripDistance = location.distance(from: previousCandidate)
+        let averageSpeed = tripDistance / interval
+        // Missing speed / stale Motion must not veto clear GPS progress.
+        // Without either corroboration, require displacement beyond both
+        // fixes' accuracy envelope using the existing drift configuration.
+        if !isMovingBySensor && !hasReportedMovement {
+            guard previousCandidate.speed < 0 || location.speed < 0 else { return false }
         }
-
-        return true
+        let requiredProgress = isMovingBySensor || hasReportedMovement
+            ? AppConfig.shared.departureConfirmationMinProgress
+            : max(AppConfig.shared.departureConfirmationMinProgress,
+                  max(previousCandidate.horizontalAccuracy, location.horizontalAccuracy)
+                    * AppConfig.shared.departureDriftResistantRatio)
+        return outwardProgress >= requiredProgress
+            && tripDistance >= requiredProgress
+            && averageSpeed >= AppConfig.shared.departureConfirmationMinAverageSpeed
     }
 
     static func isPlausibleDepartureCandidate(
@@ -3441,6 +3477,74 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
     /// Reuse an overlapping persisted stay after a provisional anchor was
     /// recreated. Correct the shared source state so all surfaces keep the
     /// original duration instead of only changing one label.
+    /// Reconcile the persisted stay off main, including stays discovered by
+    /// background reconstruction while the live state still describes a trip.
+    private func refreshCurrentStayState() {
+        let now = Date()
+        guard isTracking, currentStayRefreshTask == nil,
+              now.timeIntervalSince(lastCurrentStayRefresh) >= AppConfig.shared.currentStayRefreshInterval,
+              let container = modelContext?.container, let current = lastLocation else { return }
+        lastCurrentStayRefresh = now
+        let anchor = potentialStopStartLocation
+        let moving = isCurrentlyMoving
+        let movingStart = uiMovingStartedAt
+        let revision = locationUpdateRevision
+        currentStayRefreshTask = Task { @MainActor [weak self] in
+            let result = await SyncDayWorker.shared.refreshStay { () -> (CLLocation?, Bool) in
+                let context = ModelContext(container)
+                context.autosaveEnabled = false
+                var resolvedAnchor = anchor
+                if moving {
+                    guard let movingStart,
+                          now.timeIntervalSince(current.timestamp) < AppConfig.shared.currentLocationFreshnessThreshold,
+                          current.speed >= 0, current.speed < AppConfig.shared.stationaryDwellSpeed,
+                          current.horizontalAccuracy > 0,
+                          current.horizontalAccuracy <= AppConfig.shared.habitAnalysisAccuracyThreshold,
+                          let stay = WatchSyncManager.currentStayFootprint(
+                            in: context, anchor: current, placeID: nil, now: now,
+                            distanceThreshold: AppConfig.shared.stayDistanceThreshold
+                          ), stay.startTime >= movingStart else { return (nil, false) }
+                    resolvedAnchor = CLLocation(coordinate: current.coordinate, altitude: current.altitude,
+                                                horizontalAccuracy: current.horizontalAccuracy,
+                                                verticalAccuracy: current.verticalAccuracy,
+                                                timestamp: stay.startTime)
+                }
+                guard let resolvedAnchor else { return (nil, false) }
+                let raw = RawLocationStore.shared.loadAllDevicesLocations(for: now)
+                let changed = PersistentTimelineBuilder.continueLiveStay(
+                    anchor: resolvedAnchor, current: current, now: now, rawPoints: raw, context: context
+                )
+                if changed {
+                    do { try context.save() }
+                    catch { context.rollback(); return (nil, false) }
+                }
+                return (moving ? resolvedAnchor : nil, changed)
+            }
+            guard let self else { return }
+            defer { self.currentStayRefreshTask = nil }
+            guard self.isTracking, !Task.isCancelled else { return }
+            if self.locationUpdateRevision == revision, let restored = result.0 {
+                self.adoptRecognizedStay(restored)
+                self.checkLiveActivity(forceContentUpdate: true)
+                WatchSyncManager.shared.syncSnapshot()
+            }
+            if result.1 {
+                NotificationCenter.default.post(name: NSNotification.Name("FootprintDataChanged"), object: nil)
+            }
+        }
+    }
+
+    private func adoptRecognizedStay(_ anchor: CLLocation) {
+        potentialStopStartLocation = anchor
+        uiMovementSettleTask?.cancel()
+        uiMovementSettleTask = nil
+        uiIsMoving = false
+        uiMovingStartedAt = nil
+        lastMovingEvidenceTime = .distantPast
+        pendingDepartureLocation = nil
+        savePotentialStop()
+    }
+
     private func reconcileContinuousStayStart() {
         guard let anchor = potentialStopStartLocation,
               !isCurrentlyMoving,
@@ -3659,8 +3763,10 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
     // MARK: - Region Monitoring for Immediate Wakeup
     
     func applyLocationAccuracyMode() {
-        stationaryProbeTask?.cancel()
-        stationaryProbeTask = nil
+        if stationaryProbeTask != nil || backgroundSampleWaiter != nil {
+            finishStationaryDepartureProbe()
+            return
+        }
         let modeRaw = UserDefaults.standard.string(forKey: LocationAccuracyMode.userDefaultsKey) ?? LocationAccuracyMode.automatic.rawValue
         let mode = LocationAccuracyMode(rawValue: modeRaw) ?? .automatic
         let wasAutomaticStationaryLowPower = isUsingAutomaticStationaryLowPower
@@ -4249,17 +4355,14 @@ class LocationManager: NSObject, @preconcurrency CLLocationManagerDelegate {
                 if latestStillAtCompletedStay {
                     // Finalizing a snapshot does not begin a new visit. The
                     // first stay time owns the live duration, not its last fix.
-                    potentialStopStartLocation = CLLocation(
+                    let recognizedAnchor = CLLocation(
                         coordinate: lastLoc.coordinate, altitude: lastLoc.altitude,
                         horizontalAccuracy: lastLoc.horizontalAccuracy,
                         verticalAccuracy: lastLoc.verticalAccuracy,
                         course: lastLoc.course, speed: lastLoc.speed,
                         timestamp: candidate.startTime
                     )
-                    uiIsMoving = false
-                    uiMovingStartedAt = nil
-                    lastMovingEvidenceTime = .distantPast
-                    pendingDepartureLocation = nil
+                    adoptRecognizedStay(recognizedAnchor)
                     reconcileContinuousStayStart()
                     checkLiveActivity(forceContentUpdate: true)
                 }
